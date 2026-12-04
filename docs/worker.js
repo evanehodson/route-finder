@@ -1,0 +1,1097 @@
+/* Route Finder worker: on-demand OSM graph + elevation + bounded search.
+ *
+ * This is the browser port of the Python engine. It loads only the walkable
+ * network around the requested start, samples public Terrarium elevation tiles,
+ * and runs the same bounded multi-label Dijkstra and ranking rules. No server,
+ * API key, or prebuilt region file is required.
+ */
+
+const MI_TO_M = 1609.344;
+const FT_PER_M = 3.280839895;
+const MAX_RADIUS_M = 22000;
+const TILE_SIZE = 256;
+const TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
+const PALETTE = ["#e63946", "#1d3557", "#2a9d8f", "#f4a261", "#8338ec", "#06d6a0", "#ef476f"];
+
+const MIN_CLIMB_M = 30.0 / FT_PER_M;
+const MIN_DESCENT_M = 20.0 / FT_PER_M;
+
+const WALKABLE = new Set([
+  "footway", "path", "track", "bridleway", "cycleway", "steps", "pedestrian",
+  "living_street", "residential", "service", "unclassified", "tertiary",
+  "secondary", "primary", "trunk", "road", "corridor", "elevator",
+]);
+
+const OVERPASS_ENDPOINTS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+];
+
+let regionCache = null;
+const tileCache = new Map();
+const tilePromises = new Map();
+
+self.onmessage = async (event) => {
+  const req = event.data || {};
+  if (req.type !== "find") return;
+  const id = req.id;
+  const progress = (message) => self.postMessage({ type: "progress", id, message });
+
+  try {
+    const data = await handleFind(req, progress);
+    self.postMessage({ type: "result", id, data });
+  } catch (err) {
+    self.postMessage({
+      type: "error",
+      id,
+      message: err && err.message ? err.message : String(err),
+    });
+  }
+};
+
+async function handleFind(req, progress) {
+  const lat = Number(req.lat);
+  const lon = Number(req.lon);
+  const distanceMi = Number(req.distanceMi);
+  const gain = Number(req.gain);
+  const gainMode = req.gainMode === "total" ? "total" : "per_mile";
+  const terrain = ["rolling", "mixed", "climb"].includes(req.terrain) ? req.terrain : "mixed";
+  const topK = Math.max(1, Math.min(10, Number(req.topK) || 5));
+
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(distanceMi)) {
+    throw new Error("Invalid search parameters.");
+  }
+
+  const targetDistanceM = distanceMi * MI_TO_M;
+  const targetOut = targetDistanceM / 2;
+  const wantedRadius = Math.min(
+    MAX_RADIUS_M,
+    Math.max(1200, targetOut * 1.2 + 600)
+  );
+  const areaCapped = targetOut * 1.15 > wantedRadius;
+
+  let region = null;
+  if (regionCache) {
+    const d = haversine(regionCache.lat, regionCache.lon, lat, lon);
+    if (d + wantedRadius <= regionCache.radius * 1.02 + 100) {
+      progress("Using cached network…");
+      region = regionCache;
+    }
+  }
+
+  if (!region) {
+    region = await buildRegion(lat, lon, wantedRadius, progress);
+    regionCache = region;
+  }
+
+  const g = region.graph;
+
+  progress("Finding a connected start…");
+  const snap = nearestNode(g, lat, lon);
+  if (snap.node < 0 || snap.snapM > 3000) {
+    throw new Error(
+      "No connected network within 3 km of that start. Tap closer to a road or trail."
+    );
+  }
+
+  const targetGainTotalFt = gainMode === "per_mile" ? gain * distanceMi : gain;
+  const targetGainTotalM = targetGainTotalFt / FT_PER_M;
+
+  progress("Searching out-and-back routes…");
+  const maxExpansions = Math.min(
+    4_000_000,
+    Math.max(800_000, Math.round(distanceMi * 140_000))
+  );
+  const search = boundedSearch(g, snap.node, targetOut, {
+    tol: 0.08,
+    maxLabelsPerNode: 5,
+    dedupD: 25,
+    dedupG: 6,
+    maxExpansions,
+  });
+
+  if (!search.candidates.length) {
+    throw new Error(
+      "No route reaches that distance from this start. Try a shorter distance or a different start."
+    );
+  }
+
+  progress("Scoring routes…");
+  const routes = buildRouteRecords(g, search.labels, search.candidates);
+  if (!routes.length) {
+    throw new Error("No usable routes found here. Try a different start or distance.");
+  }
+
+  const ranked = rankRoutes(routes, search.labels, {
+    targetDistanceM,
+    targetGainTotalM,
+    terrain,
+    gainTolerance: 0.18,
+    overGainTolerance: 0.35,
+    overGainPenalty: 0.3,
+    weights: [0.55, 0.30, 0.15],
+    topK,
+    minFeasible: 25,
+  });
+
+  const outRoutes = [];
+  for (let i = 0; i < ranked.routes.length; i++) {
+    const r = ranked.routes[i];
+    const outNodes = search.labels.pathNodes(r.lid);
+    const extra = routeShape(g, outNodes, r.gainM);
+    outRoutes.push({
+      rank: i + 1,
+      color: PALETTE[i % PALETTE.length],
+      distance_mi: round(r.distanceM / MI_TO_M, 2),
+      gain_ft: Math.round(r.gainM * FT_PER_M),
+      gain_per_mi: Math.round((r.gainM * FT_PER_M) / Math.max(0.01, r.distanceM / MI_TO_M)),
+      turnaround: [
+        round(g.lon[outNodes[outNodes.length - 1]], 6),
+        round(g.lat[outNodes[outNodes.length - 1]], 6),
+      ],
+      geometry: extra.geometry,
+      profile: extra.profile,
+    });
+  }
+
+  return {
+    origin: [round(g.lon[snap.node], 6), round(g.lat[snap.node], 6)],
+    origin_snap_m: Math.round(snap.snapM * 10) / 10,
+    requested: {
+      distance_mi: distanceMi,
+      gain,
+      gain_mode: gainMode,
+      terrain,
+    },
+    capped: ranked.capped,
+    relaxed: ranked.relaxed,
+    effective_gain_ft: Math.round(ranked.effectiveGainM * FT_PER_M),
+    requested_gain_ft: Math.round(targetGainTotalM * FT_PER_M),
+    max_gain_ft: Math.round(ranked.maxGainM * FT_PER_M),
+    n_candidates: routes.length,
+    n_feasible: ranked.nFeasible,
+    search: {
+      expansions: search.expansions,
+      hit_cap: search.hitCap,
+      labels: search.labelCount,
+      candidates: search.candidates.length,
+      profiled: routes.length,
+      radius_km: round(region.radius / 1000, 1),
+      area_capped: areaCapped,
+      dem_missing: g.demMissing || 0,
+      source: region.source,
+      n_nodes: g.n,
+      n_edges: g.edgeCount,
+    },
+    routes: outRoutes,
+  };
+}
+
+/* ---------- data loading ---------- */
+
+async function buildRegion(lat, lon, radius, progress) {
+  const raw = await loadOsm(lat, lon, radius, progress);
+  progress(`Building network from ${raw.source}…`);
+  const g = buildGraph(raw);
+  if (g.n < 2 || g.edgeCount < 2) {
+    throw new Error("No walkable paths found around that start.");
+  }
+
+  progress(`Sampling elevation for ${g.n.toLocaleString()} points…`);
+  const dem = await sampleElevations(g, progress);
+  g.elev = dem.elev;
+  g.demMissing = dem.missing;
+  computeDelev(g);
+
+  return { lat, lon, radius, graph: g, source: raw.source };
+}
+
+async function loadOsm(lat, lon, radius, progress) {
+  const box = bboxFor(lat, lon, radius);
+  const area = (box.east - box.west) * (box.north - box.south);
+  let lastErr = null;
+
+  // The OSM API is fast for small/rural boxes. It returns all map data, so for
+  // dense cities it usually rejects the request quickly for having too many
+  // nodes; then we fall back to Overpass, which can filter to highways.
+  if (area <= 0.24) {
+    const url =
+      "https://api.openstreetmap.org/api/0.6/map.json?bbox=" +
+      `${box.west},${box.south},${box.east},${box.north}`;
+    try {
+      progress("Trying OpenStreetMap API…");
+      const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, 25000);
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(text || `OSM API ${res.status}`);
+      }
+      const json = await res.json();
+      if (json.elements && json.elements.length) {
+        return { ...parseElements(json.elements), source: "OpenStreetMap API" };
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  const query = overpassQuery(lat, lon, radius);
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      progress(`Loading trails from ${hostOf(endpoint)}…`);
+      const json = await overpassRequest(endpoint, query, 90000);
+      if (json.elements && json.elements.length) {
+        return { ...parseElements(json.elements), source: hostOf(endpoint) };
+      }
+      throw new Error("No map data returned.");
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw new Error(
+    "Couldn't load map data for this area. Check your connection and try again." +
+      (lastErr ? ` (${lastErr.message})` : "")
+  );
+}
+
+function bboxFor(lat, lon, radius) {
+  const dLat = radius / 111320;
+  const cos = Math.max(0.1, Math.abs(Math.cos((lat * Math.PI) / 180)));
+  const dLon = radius / (111320 * cos);
+  return {
+    west: Math.max(-180, lon - dLon),
+    south: Math.max(-90, lat - dLat),
+    east: Math.min(180, lon + dLon),
+    north: Math.min(90, lat + dLat),
+  };
+}
+
+function overpassQuery(lat, lon, radius) {
+  const highways =
+    "footway|path|track|bridleway|cycleway|steps|pedestrian|living_street|" +
+    "residential|service|unclassified|tertiary|secondary|primary|trunk|road|corridor";
+  return (
+    `[out:json][timeout:90];` +
+    `way(around:${Math.round(radius)},${lat},${lon})["highway"~"^(${highways})$"];` +
+    `out body;>;out skel qt;`
+  );
+}
+
+async function overpassRequest(url, query, timeoutMs) {
+  const body = new URLSearchParams({ data: query });
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body,
+    },
+    timeoutMs
+  );
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Overpass ${res.status}`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    throw new Error("Overpass returned an unreadable response.");
+  }
+}
+
+function parseElements(elements) {
+  const nodes = new Map();
+  const ways = [];
+  for (const e of elements) {
+    if (e.type === "node") {
+      if (Number.isFinite(e.lat) && Number.isFinite(e.lon)) {
+        nodes.set(String(e.id), [e.lat, e.lon]);
+      }
+    } else if (e.type === "way") {
+      ways.push({
+        id: String(e.id),
+        nodes: (e.nodes || []).map(String),
+        tags: e.tags || {},
+      });
+    }
+  }
+  return { nodes, ways };
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function hostOf(url) {
+  try { return new URL(url).host; } catch (_) { return "Overpass"; }
+}
+
+/* ---------- graph ---------- */
+
+function walkableWay(tags) {
+  if (!tags || !WALKABLE.has(tags.highway)) return false;
+  if (tags.area === "yes") return false;
+  if (tags.foot === "no" || tags.foot === "private") return false;
+  if (tags.access === "no" || tags.access === "private") {
+    if (tags.foot !== "yes" && tags.wheelchair !== "yes") return false;
+  }
+  return true;
+}
+
+function buildGraph(raw) {
+  const used = new Set();
+  const goodWays = [];
+
+  for (const way of raw.ways) {
+    if (!walkableWay(way.tags)) continue;
+    const refs = [];
+    for (const id of way.nodes) if (raw.nodes.has(id)) refs.push(id);
+    if (refs.length < 2) continue;
+    goodWays.push(refs);
+    for (const id of refs) used.add(id);
+  }
+
+  if (!used.size) throw new Error("No walkable paths found around that start.");
+
+  const ids = Array.from(used);
+  const n = ids.length;
+  const index = new Map();
+  const lat = new Float64Array(n);
+  const lon = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const id = ids[i];
+    index.set(id, i);
+    const c = raw.nodes.get(id);
+    lat[i] = c[0];
+    lon[i] = c[1];
+  }
+
+  const edgeMap = new Map();
+  for (const refs of goodWays) {
+    for (let j = 1; j < refs.length; j++) {
+      const ia = index.get(refs[j - 1]);
+      const ib = index.get(refs[j]);
+      if (ia === ib) continue;
+      const a = ia < ib ? ia : ib;
+      const b = ia < ib ? ib : ia;
+      const key = a * n + b;
+      if (edgeMap.has(key)) continue;
+      const d = haversine(lat[a], lon[a], lat[b], lon[b]);
+      if (d < 0.05) continue;
+      edgeMap.set(key, d);
+    }
+  }
+
+  const m = edgeMap.size;
+  const src = new Int32Array(m);
+  const dst = new Int32Array(m);
+  const len = new Float64Array(m);
+  let k = 0;
+  for (const [key, d] of edgeMap) {
+    const a = Math.floor(key / n);
+    const b = key - a * n;
+    src[k] = a;
+    dst[k] = b;
+    len[k] = d;
+    k++;
+  }
+
+  const deg = new Int32Array(n);
+  for (let i = 0; i < m; i++) {
+    deg[src[i]]++;
+    deg[dst[i]]++;
+  }
+  const indptr = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) indptr[i + 1] = indptr[i] + deg[i];
+
+  const to = new Int32Array(m * 2);
+  const length = new Float64Array(m * 2);
+  const cursor = indptr.slice(0, n);
+  for (let i = 0; i < m; i++) {
+    let p = cursor[src[i]]++;
+    to[p] = dst[i];
+    length[p] = len[i];
+    p = cursor[dst[i]]++;
+    to[p] = src[i];
+    length[p] = len[i];
+  }
+
+  const g = {
+    n,
+    lat,
+    lon,
+    elev: null,
+    indptr,
+    to,
+    length,
+    delev: new Float64Array(m * 2),
+    compSize: componentSizes(n, src, dst),
+    edgeCount: m,
+    demMissing: 0,
+  };
+  return g;
+}
+
+function componentSizes(n, src, dst) {
+  const parent = new Int32Array(n);
+  const size = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    parent[i] = i;
+    size[i] = 1;
+  }
+  const find = (x) => {
+    let root = x;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[x] !== root) {
+      const next = parent[x];
+      parent[x] = root;
+      x = next;
+    }
+    return root;
+  };
+  for (let i = 0; i < src.length; i++) {
+    let a = find(src[i]);
+    let b = find(dst[i]);
+    if (a === b) continue;
+    if (size[a] < size[b]) {
+      const t = a; a = b; b = t;
+    }
+    parent[b] = a;
+    size[a] += size[b];
+  }
+  const counts = new Int32Array(n);
+  for (let i = 0; i < n; i++) counts[find(i)]++;
+  const comp = new Int32Array(n);
+  for (let i = 0; i < n; i++) comp[i] = counts[find(i)];
+  return comp;
+}
+
+function computeDelev(g) {
+  for (let u = 0; u < g.n; u++) {
+    const start = g.indptr[u];
+    const end = g.indptr[u + 1];
+    const eu = g.elev[u];
+    for (let p = start; p < end; p++) {
+      g.delev[p] = g.elev[g.to[p]] - eu;
+    }
+  }
+}
+
+function nearestNode(g, lat, lon) {
+  const kx = Math.cos((lat * Math.PI) / 180) * 111320;
+  const ky = 110540;
+  const minComponent = Math.max(50, Math.floor(g.n / 100));
+  let best = -1;
+  let bestD2 = Infinity;
+  let bestGood = -1;
+  let bestGoodD2 = Infinity;
+
+  for (let i = 0; i < g.n; i++) {
+    const dx = (g.lon[i] - lon) * kx;
+    const dy = (g.lat[i] - lat) * ky;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      best = i;
+    }
+    if (g.compSize[i] >= minComponent && d2 < bestGoodD2) {
+      bestGoodD2 = d2;
+      bestGood = i;
+    }
+  }
+
+  if (bestGood >= 0) return { node: bestGood, snapM: Math.sqrt(bestGoodD2) };
+  return { node: best, snapM: Math.sqrt(bestD2) };
+}
+
+/* ---------- elevation ---------- */
+
+async function sampleElevations(g, progress) {
+  let minLat = 90, maxLat = -90, minLon = 180, maxLon = -180;
+  for (let i = 0; i < g.n; i++) {
+    if (g.lat[i] < minLat) minLat = g.lat[i];
+    if (g.lat[i] > maxLat) maxLat = g.lat[i];
+    if (g.lon[i] < minLon) minLon = g.lon[i];
+    if (g.lon[i] > maxLon) maxLon = g.lon[i];
+  }
+
+  let z = 13;
+  while (z > 9 && tileCount(z, minLat, maxLat, minLon, maxLon) > 400) z--;
+
+  const x0 = Math.floor(tileX(minLon, z));
+  const x1 = Math.floor(tileX(maxLon, z));
+  const y0 = Math.floor(tileY(maxLat, z));
+  const y1 = Math.floor(tileY(minLat, z));
+  const keys = [];
+  for (let x = x0; x <= x1; x++) {
+    for (let y = y0; y <= y1; y++) keys.push([x, y]);
+  }
+
+  let done = 0;
+  progress(`Sampling elevation… 0/${keys.length} tiles`);
+  await mapLimit(keys, 6, async ([x, y]) => {
+    await loadTile(z, x, y);
+    done++;
+    if (done === keys.length || done % 10 === 0) {
+      progress(`Sampling elevation… ${done}/${keys.length} tiles`);
+    }
+  });
+
+  const elev = new Float32Array(g.n);
+  let missing = 0;
+  for (let i = 0; i < g.n; i++) {
+    const v = sampleTile(z, g.lon[i], g.lat[i]);
+    if (v === null) missing++;
+    elev[i] = v === null ? 0 : v;
+  }
+  return { elev, missing };
+}
+
+function tileCount(z, minLat, maxLat, minLon, maxLon) {
+  const x0 = Math.floor(tileX(minLon, z));
+  const x1 = Math.floor(tileX(maxLon, z));
+  const y0 = Math.floor(tileY(maxLat, z));
+  const y1 = Math.floor(tileY(minLat, z));
+  return (x1 - x0 + 1) * (y1 - y0 + 1);
+}
+
+function tileX(lon, z) {
+  return ((lon + 180) / 360) * 2 ** z;
+}
+
+function tileY(lat, z) {
+  const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+  const rad = (clamped * Math.PI) / 180;
+  return ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * 2 ** z;
+}
+
+async function loadTile(z, x, y) {
+  const key = `${z}/${x}/${y}`;
+  if (tileCache.has(key)) return tileCache.get(key);
+  if (tilePromises.has(key)) return tilePromises.get(key);
+
+  const promise = (async () => {
+    try {
+      const url = TILE_URL.replace("{z}", z).replace("{x}", x).replace("{y}", y);
+      const res = await fetchWithTimeout(url, {}, 30000);
+      if (!res.ok) throw new Error(`DEM ${res.status}`);
+      const blob = await res.blob();
+      const bitmap = await createImageBitmap(blob);
+      const canvas = new OffscreenCanvas(TILE_SIZE, TILE_SIZE);
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(bitmap, 0, 0);
+      if (bitmap.close) bitmap.close();
+      const pixels = ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
+      const elev = new Int16Array(TILE_SIZE * TILE_SIZE);
+      for (let i = 0, p = 0; i < elev.length; i++, p += 4) {
+        elev[i] = Math.round(
+          pixels[p] * 256 + pixels[p + 1] + pixels[p + 2] / 256 - 32768
+        );
+      }
+      tileCache.set(key, elev);
+      return elev;
+    } catch (_) {
+      tileCache.set(key, null);
+      return null;
+    } finally {
+      tilePromises.delete(key);
+      if (tileCache.size > 512) {
+        const oldest = tileCache.keys().next().value;
+        tileCache.delete(oldest);
+      }
+    }
+  })();
+
+  tilePromises.set(key, promise);
+  return promise;
+}
+
+function sampleTile(z, lon, lat) {
+  const n = 2 ** z;
+  const xt = ((lon + 180) / 360) * n;
+  const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+  const rad = (clamped * Math.PI) / 180;
+  const yt = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
+  const x = Math.floor(xt);
+  const y = Math.floor(yt);
+  const tile = tileCache.get(`${z}/${x}/${y}`);
+  if (!tile) return null;
+  const px = Math.max(0, Math.min(TILE_SIZE - 1, Math.floor((xt - x) * TILE_SIZE)));
+  const py = Math.max(0, Math.min(TILE_SIZE - 1, Math.floor((yt - y) * TILE_SIZE)));
+  return tile[py * TILE_SIZE + px];
+}
+
+async function mapLimit(items, limit, fn) {
+  let next = 0;
+  const count = Math.min(limit, items.length);
+  const workers = [];
+  for (let w = 0; w < count; w++) {
+    workers.push((async () => {
+      while (next < items.length) {
+        const i = next++;
+        await fn(items[i], i);
+      }
+    })());
+  }
+  await Promise.all(workers);
+}
+
+/* ---------- search ---------- */
+
+class LabelStore {
+  constructor(cap = 4096) {
+    this.cap = cap;
+    this.size = 0;
+    this.node = new Int32Array(cap);
+    this.dist = new Float64Array(cap);
+    this.gain = new Float32Array(cap);
+    this.parent = new Int32Array(cap);
+    this.alive = new Uint8Array(cap);
+  }
+
+  add(node, dist, gain, parent) {
+    if (this.size === this.cap) this.grow();
+    const i = this.size++;
+    this.node[i] = node;
+    this.dist[i] = dist;
+    this.gain[i] = gain;
+    this.parent[i] = parent;
+    this.alive[i] = 1;
+    return i;
+  }
+
+  grow() {
+    const cap = this.cap * 2;
+    const node = new Int32Array(cap); node.set(this.node); this.node = node;
+    const dist = new Float64Array(cap); dist.set(this.dist); this.dist = dist;
+    const gain = new Float32Array(cap); gain.set(this.gain); this.gain = gain;
+    const parent = new Int32Array(cap); parent.set(this.parent); this.parent = parent;
+    const alive = new Uint8Array(cap); alive.set(this.alive); this.alive = alive;
+    this.cap = cap;
+  }
+
+  pathNodes(id) {
+    const out = [];
+    while (id !== -1) {
+      out.push(this.node[id]);
+      id = this.parent[id];
+    }
+    out.reverse();
+    return out;
+  }
+}
+
+class MinHeap {
+  constructor() {
+    this.d = [];
+    this.v = [];
+  }
+
+  get size() { return this.d.length; }
+
+  push(dist, id) {
+    const d = this.d;
+    const v = this.v;
+    let i = d.length;
+    d.push(dist);
+    v.push(id);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (d[parent] <= dist) break;
+      d[i] = d[parent];
+      v[i] = v[parent];
+      i = parent;
+    }
+    d[i] = dist;
+    v[i] = id;
+  }
+
+  pop() {
+    const d = this.d;
+    const v = this.v;
+    const topD = d[0];
+    const topV = v[0];
+    const lastD = d.pop();
+    const lastV = v.pop();
+    if (d.length) {
+      let i = 0;
+      const n = d.length;
+      while (true) {
+        const left = 2 * i + 1;
+        if (left >= n) break;
+        const right = left + 1;
+        const child = right < n && d[right] < d[left] ? right : left;
+        if (d[child] >= lastD) break;
+        d[i] = d[child];
+        v[i] = v[child];
+        i = child;
+      }
+      d[i] = lastD;
+      v[i] = lastV;
+    }
+    return [topD, topV];
+  }
+}
+
+function boundedSearch(g, origin, targetOut, opts) {
+  const lo = targetOut * (1 - opts.tol);
+  const hi = targetOut * (1 + opts.tol);
+  const L = new LabelStore();
+  const perNode = new Array(g.n).fill(null);
+  const heap = new MinHeap();
+  const candidates = [];
+
+  const originId = L.add(origin, 0, 0, -1);
+  perNode[origin] = [originId];
+  heap.push(0, originId);
+
+  let expansions = 0;
+  let hitCap = false;
+
+  while (heap.size) {
+    const [d, lid] = heap.pop();
+    if (!L.alive[lid]) continue;
+
+    if (d >= lo) candidates.push(lid);
+
+    expansions++;
+    if (expansions > opts.maxExpansions) {
+      hitCap = true;
+      break;
+    }
+
+    const u = L.node[lid];
+    const baseGain = L.gain[lid];
+    const start = g.indptr[u];
+    const end = g.indptr[u + 1];
+
+    for (let p = start; p < end; p++) {
+      const v = g.to[p];
+      const nd = d + g.length[p];
+      if (nd > hi) continue;
+      const ng = baseGain + Math.abs(g.delev[p]);
+
+      const ids = perNode[v];
+      let dup = false;
+      if (ids) {
+        for (let j = 0; j < ids.length; j++) {
+          const oid = ids[j];
+          if (Math.abs(L.dist[oid] - nd) <= opts.dedupD &&
+              Math.abs(L.gain[oid] - ng) <= opts.dedupG) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (dup) continue;
+
+      const nid = L.add(v, nd, ng, lid);
+      if (perNode[v]) perNode[v].push(nid);
+      else perNode[v] = [nid];
+      if (perNode[v].length > opts.maxLabelsPerNode) {
+        perNode[v] = capLabels(perNode[v], L, opts.maxLabelsPerNode);
+      }
+      heap.push(nd, nid);
+    }
+  }
+
+  return {
+    labels: L,
+    candidates,
+    expansions,
+    hitCap,
+    labelCount: L.size,
+  };
+}
+
+function capLabels(ids, L, maxN) {
+  if (ids.length <= maxN) return ids;
+  const order = ids.slice().sort((a, b) => L.gain[a] - L.gain[b]);
+  const step = order.length / maxN;
+  const keep = new Set();
+  for (let j = 0; j < maxN; j++) {
+    keep.add(order[Math.min(Math.floor(j * step), order.length - 1)]);
+  }
+  const kept = [];
+  for (const id of ids) {
+    if (keep.has(id)) kept.push(id);
+    else L.alive[id] = 0;
+  }
+  return kept;
+}
+
+/* ---------- route profiling ---------- */
+
+function buildRouteRecords(g, L, candidates) {
+  const picked = sampleCandidates(candidates, L, 3000);
+  const routes = [];
+  for (const lid of picked) {
+    const nodes = L.pathNodes(lid);
+    if (nodes.length < 2) continue;
+    const metrics = profileMetrics(g, nodes, 2 * L.dist[lid]);
+    if (!metrics) continue;
+    routes.push({
+      lid,
+      distanceM: 2 * L.dist[lid],
+      gainM: metrics.gainM,
+      gainPerM: metrics.gainM / Math.max(1, metrics.distanceM),
+      nEff: metrics.nEff,
+      largestShare: metrics.largestShare,
+    });
+  }
+  return routes;
+}
+
+function sampleCandidates(candidates, L, maxN) {
+  const n = candidates.length;
+  if (n <= maxN) return candidates;
+
+  const gains = new Float64Array(n);
+  for (let i = 0; i < n; i++) gains[i] = L.gain[candidates[i]];
+  const order = Array.from({ length: n }, (_, i) => i);
+  order.sort((a, b) => gains[a] - gains[b]);
+
+  const bins = 20;
+  const perBin = Math.max(1, Math.floor(maxN / bins));
+  const picked = [];
+
+  for (let b = 0; b < bins; b++) {
+    const start = Math.floor((b * n) / bins);
+    const end = Math.floor(((b + 1) * n) / bins);
+    const idx = order.slice(start, end);
+    if (!idx.length) continue;
+    idx.sort((a, b) => L.dist[candidates[a]] - L.dist[candidates[b]]);
+    const take = Math.min(perBin, idx.length);
+    for (let j = 0; j < take; j++) {
+      const pos = take === 1 ? 0 : Math.round((j * (idx.length - 1)) / (take - 1));
+      picked.push(candidates[idx[pos]]);
+    }
+  }
+  return picked;
+}
+
+function profileMetrics(g, nodes, distanceM) {
+  const m = nodes.length;
+  const series = new Float64Array(2 * m - 1);
+  for (let i = 0; i < m; i++) series[i] = g.elev[nodes[i]];
+  for (let i = m - 2, j = m; i >= 0; i--, j++) series[j] = g.elev[nodes[i]];
+
+  let gain = 0;
+  for (let i = 1; i < series.length; i++) {
+    const d = series[i] - series[i - 1];
+    if (d > 0) gain += d;
+  }
+
+  const climbs = segmentClimbs(series, MIN_CLIMB_M, MIN_DESCENT_M);
+  let nEff = 0;
+  let largestShare = 0;
+  if (climbs.length) {
+    let sum = 0;
+    let sumSq = 0;
+    let max = 0;
+    for (const v of climbs) {
+      sum += v;
+      sumSq += v * v;
+      if (v > max) max = v;
+    }
+    if (sum > 0) {
+      nEff = (sum * sum) / sumSq;
+      largestShare = max / sum;
+    }
+  }
+
+  return { distanceM, gainM: gain, nEff, largestShare };
+}
+
+function segmentClimbs(elev, minGain, minDescent) {
+  const climbs = [];
+  let start = -1;
+  let peakVal = 0;
+  for (let i = 1; i < elev.length; i++) {
+    const v = elev[i];
+    if (start < 0) {
+      if (v > elev[i - 1]) {
+        start = i - 1;
+        peakVal = v;
+      }
+    } else if (v > peakVal) {
+      peakVal = v;
+    } else if (peakVal - v >= minDescent) {
+      if (peakVal - elev[start] >= minGain) climbs.push(peakVal - elev[start]);
+      start = -1;
+    }
+  }
+  if (start >= 0 && peakVal - elev[start] >= minGain) {
+    climbs.push(peakVal - elev[start]);
+  }
+  return climbs;
+}
+
+function routeShape(g, nodes, gainM) {
+  const m = nodes.length;
+  const outElev = new Float64Array(m);
+  const outDist = new Float64Array(m);
+  for (let i = 0; i < m; i++) outElev[i] = g.elev[nodes[i]];
+  for (let i = 1; i < m; i++) {
+    outDist[i] = outDist[i - 1] + haversine(
+      g.lat[nodes[i - 1]], g.lon[nodes[i - 1]],
+      g.lat[nodes[i]], g.lon[nodes[i]]
+    );
+  }
+  const total = outDist[m - 1];
+
+  const d = new Float64Array(2 * m - 1);
+  const e = new Float64Array(2 * m - 1);
+  for (let i = 0; i < m; i++) {
+    d[i] = outDist[i];
+    e[i] = outElev[i];
+  }
+  for (let i = m - 2, j = m; i >= 0; i--, j++) {
+    d[j] = total + (total - outDist[i]);
+    e[j] = outElev[i];
+  }
+
+  const profIdx = sampleIndices(d.length, 140);
+  const profile = {
+    dist_mi: profIdx.map((i) => Math.round((d[i] / MI_TO_M) * 1000) / 1000),
+    elev_ft: profIdx.map((i) => Math.round(e[i] * FT_PER_M * 10) / 10),
+  };
+
+  const coords = [];
+  for (let i = 0; i < m; i++) coords.push([g.lon[nodes[i]], g.lat[nodes[i]]]);
+  for (let i = m - 2; i >= 0; i--) coords.push([g.lon[nodes[i]], g.lat[nodes[i]]]);
+  const geomIdx = sampleIndices(coords.length, 700);
+  const geometry = geomIdx.map((i) => [
+    Math.round(coords[i][0] * 1e6) / 1e6,
+    Math.round(coords[i][1] * 1e6) / 1e6,
+  ]);
+
+  return { profile, geometry, distanceM: 2 * total, gainM };
+}
+
+function sampleIndices(n, max) {
+  if (n <= max) {
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) out[i] = i;
+    return out;
+  }
+  const out = new Array(max);
+  for (let i = 0; i < max; i++) out[i] = Math.round((i * (n - 1)) / (max - 1));
+  return out;
+}
+
+/* ---------- ranking ---------- */
+
+function rankRoutes(routes, L, opts) {
+  const gains = routes.map((r) => r.gainM);
+  const maxGain = Math.max(...gains);
+  const requested = opts.targetGainTotalM;
+  const capped = requested > maxGain * 1.02;
+  let effective = capped ? maxGain : requested;
+  if (effective <= 0) effective = maxGain || 1;
+
+  const under = opts.gainTolerance + (capped ? 0.12 : 0);
+  const lo = effective * (1 - under);
+  const hi = effective * (1 + opts.overGainTolerance);
+
+  let feasible = routes.filter((r) => r.gainM >= lo && r.gainM <= hi);
+  let relaxed = false;
+  if (feasible.length < opts.minFeasible) {
+    feasible = routes
+      .slice()
+      .sort((a, b) => Math.abs(a.gainM - effective) - Math.abs(b.gainM - effective))
+      .slice(0, opts.minFeasible);
+    relaxed = true;
+  }
+
+  const nEffPos = normalize(feasible.map((r) => r.nEff));
+  const sharePos = normalize(feasible.map((r) => r.largestShare));
+  const targetTerrain = opts.terrain === "climb" ? 0 : opts.terrain === "rolling" ? 1 : 0.5;
+
+  const [w1, w2, w3] = opts.weights;
+  for (let i = 0; i < feasible.length; i++) {
+    const r = feasible[i];
+    r.terrainPos = 0.5 * nEffPos[i] + 0.5 * (1 - sharePos[i]);
+    const dErr = Math.abs(r.distanceM - opts.targetDistanceM) / opts.targetDistanceM;
+    const gErr = r.gainM >= effective
+      ? (r.gainM / effective - 1) * opts.overGainPenalty
+      : (effective - r.gainM) / effective;
+    const tErr = Math.abs(r.terrainPos - targetTerrain);
+    r.score = w1 * dErr + w2 * gErr + w3 * tErr;
+  }
+
+  feasible.sort((a, b) => a.score - b.score);
+
+  const selected = [];
+  const cores = [];
+  for (const r of feasible) {
+    const nodes = L.pathNodes(r.lid);
+    if (!nodes || nodes.length < 2) continue;
+    const core = new Set(nodes.slice(Math.floor(nodes.length / 4)));
+    if (!core.size) continue;
+    let dup = false;
+    for (const prev of cores) {
+      let inter = 0;
+      for (const x of core) if (prev.has(x)) inter++;
+      if (inter / core.size > 0.55) {
+        dup = true;
+        break;
+      }
+    }
+    if (dup) continue;
+    cores.push(core);
+    selected.push(r);
+    if (selected.length >= opts.topK) break;
+  }
+
+  return {
+    routes: selected,
+    capped,
+    relaxed,
+    effectiveGainM: effective,
+    maxGainM: maxGain,
+    nFeasible: feasible.length,
+  };
+}
+
+function normalize(values) {
+  const n = values.length;
+  if (!n) return [];
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const v of values) {
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (hi - lo < 1e-9) return new Array(n).fill(0.5);
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = (values[i] - lo) / (hi - lo);
+  return out;
+}
+
+/* ---------- misc ---------- */
+
+function haversine(lat1, lon1, lat2, lon2) {
+  const r1 = (lat1 * Math.PI) / 180;
+  const r2 = (lat2 * Math.PI) / 180;
+  const dLat = r2 - r1;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(r1) * Math.cos(r2) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(Math.min(1, Math.max(0, a))));
+}
+
+function round(v, digits) {
+  const f = 10 ** digits;
+  return Math.round(v * f) / f;
+}

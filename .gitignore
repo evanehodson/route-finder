@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+cache/
+data/cache/
+data/graphs/
+data/pbf/
+data/out/
+*.osm.pbf
+*.pkl
+*.graphml
+*.png
+.DS_Store
+.env

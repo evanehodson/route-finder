@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Route Finder</title>
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+  :root {
+    --ink: #111417;
+    --muted: #6b7580;
+    --line: #e6e9ec;
+    --bg: rgba(255, 255, 255, 0.95);
+    --accent: #e63946;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+  #map { position: absolute; inset: 0; }
+
+  .panel {
+    position: absolute; top: 12px; left: 12px; width: 360px;
+    max-width: calc(100vw - 24px); max-height: calc(100vh - 24px);
+    overflow-y: auto; overscroll-behavior: contain;
+    background: var(--bg); backdrop-filter: blur(12px);
+    border: 1px solid rgba(0, 0, 0, 0.07); border-radius: var(--radius);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+    padding: 16px; z-index: 5;
+  }
+  .panel::-webkit-scrollbar { width: 8px; }
+  .panel::-webkit-scrollbar-thumb { background: #d7dbe0; border-radius: 99px; }
+
+  h1 { font-size: 15px; margin: 0 0 14px; letter-spacing: -0.2px; }
+
+  .field { margin-bottom: 14px; }
+  .fhead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .flabel { font-size: 11px; font-weight: 600; letter-spacing: 0.04em;
+    text-transform: uppercase; color: var(--muted); }
+  .fval { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+  input[type="range"] {
+    -webkit-appearance: none; appearance: none;
+    width: 100%; height: 24px; margin: 4px 0 0;
+    background: transparent; cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px; background: #e3e7ea; border-radius: 99px;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 18px; height: 18px; margin-top: -7px;
+    border-radius: 50%; background: var(--ink); border: 3px solid #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  }
+  input[type="range"]::-moz-range-track {
+    height: 4px; background: #e3e7ea; border-radius: 99px;
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 12px; height: 12px; border-radius: 50%; background: var(--ink);
+    border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  }
+  .ticks { display: flex; justify-content: space-between; font-size: 10px;
+    color: var(--muted); margin-top: -2px; }
+
+  .unit { display: flex; gap: 4px; margin-top: 6px; }
+  .unit button {
+    border: 1px solid var(--line); background: #fff; color: var(--muted);
+    font-size: 10px; font-weight: 600; padding: 3px 7px; border-radius: 6px;
+    cursor: pointer;
+  }
+  .unit button.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+
+  .locate {
+    width: 100%; border: 1px solid var(--line); background: #fff;
+    border-radius: 10px; padding: 10px; font-size: 13px; font-weight: 600;
+    color: var(--ink); cursor: pointer; margin-bottom: 14px;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+  }
+  .locate:hover { border-color: #b9c2c8; }
+
+  .go {
+    width: 100%; border: 0; border-radius: 10px; padding: 11px;
+    font-size: 14px; font-weight: 700; cursor: pointer;
+    background: var(--ink); color: #fff;
+  }
+  .go:hover { opacity: 0.92; }
+  .go:disabled { opacity: 0.5; cursor: default; }
+
+  .status { font-size: 12px; color: var(--muted); margin-top: 10px; line-height: 1.4; }
+  .status.err { color: #b3261e; }
+
+  .notes { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+  .note { font-size: 11px; background: #fff7ec; border: 1px solid #f3ddc0;
+    border-radius: 8px; padding: 7px 9px; color: #7a4a12; line-height: 1.4; }
+
+  .results { margin-top: 4px; }
+  .res-head { font-size: 11px; color: var(--muted); padding: 10px 0 2px; }
+
+  .row {
+    padding: 10px 0; border-top: 1px solid var(--line); cursor: pointer;
+    transition: background 0.12s ease;
+  }
+  .row:first-of-type { border-top: 0; }
+  .row:hover { background: #f6f7f8; }
+  .row.active {
+    background: #f4f5f6; box-shadow: inset 3px 0 0 var(--accent);
+    border-radius: 6px; padding-left: 8px; padding-right: 6px;
+  }
+  .row-top { display: flex; align-items: center; gap: 8px; }
+  .swatch { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .r-dist { font-weight: 700; font-size: 13px;
+    font-variant-numeric: tabular-nums; }
+  .r-gain { margin-left: auto; font-weight: 600; font-size: 12px; color: #3d474e;
+    font-variant-numeric: tabular-nums; }
+  .gpx { border: 1px solid var(--line); background: #fff; color: var(--muted);
+    font-size: 9px; font-weight: 700; letter-spacing: 0.03em;
+    padding: 2px 5px; border-radius: 5px; cursor: pointer; }
+  .gpx:hover { border-color: #b9c2c8; color: var(--ink); }
+  .prof { width: 100%; height: 34px; display: block; margin-top: 6px; }
+  .prof .line { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+  .prof .area { opacity: 0.12; stroke: none; }
+
+  @media (max-width: 760px) {
+    .panel {
+      top: auto; bottom: 0; left: 0; right: 0; width: auto; max-width: none;
+      max-height: 62vh; border-radius: 18px 18px 0 0;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <h1>Route Finder</h1>
+
+  <button class="locate" id="locate">◎ Use my location</button>
+
+  <div class="field">
+    <div class="fhead"><span class="flabel">Distance</span><span class="fval" id="distanceVal">8 mi</span></div>
+    <input type="range" id="distanceSlider" min="1" max="30" step="0.5" value="8">
+  </div>
+
+  <div class="field">
+    <div class="fhead"><span class="flabel">Vertical gain</span><span class="fval" id="gainVal">400 ft/mi</span></div>
+    <input type="range" id="gainSlider" min="0" max="600" step="10" value="400">
+    <div class="unit" id="gainMode">
+      <button data-m="per_mile" class="on">ft/mi</button>
+      <button data-m="total">ft total</button>
+    </div>
+  </div>
+
+  <div class="field">
+    <div class="fhead"><span class="flabel">Terrain</span><span class="fval" id="terrainVal">In-between</span></div>
+    <input type="range" id="terrainSlider" min="0" max="2" step="1" value="1">
+    <div class="ticks"><span>Rolling</span><span>Big climb</span></div>
+  </div>
+
+  <button class="go" id="go">Find routes</button>
+  <div class="status" id="status"></div>
+  <div class="notes" id="notes"></div>
+  <div class="results" id="results"></div>
+</div>
+
+<script>
+const state = {
+  origin: null,
+  distance: 8,
+  gain: 400,
+  gainMode: "per_mile",
+  terrain: "mixed",
+  routes: [],
+  active: -1,
+  busy: false,
+};
+
+const TERRAIN = ["rolling", "mixed", "climb"];
+const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
+
+const el = (id) => document.getElementById(id);
+
+const map = new maplibregl.Map({
+  container: "map",
+  style: "https://tiles.openfreemap.org/styles/liberty",
+  center: [-85.5890, 45.0556],
+  zoom: 11,
+  attributionControl: true,
+});
+
+let originMarker = null;
+
+function setOrigin(lngLat, fly) {
+  state.origin = [lngLat.lng, lngLat.lat];
+  if (!originMarker) {
+    originMarker = new maplibregl.Marker({ color: "#111", draggable: true })
+      .setLngLat(lngLat)
+      .addTo(map);
+    originMarker.on("dragend", () => setOrigin(originMarker.getLngLat(), false));
+  } else {
+    originMarker.setLngLat(lngLat);
+  }
+  if (fly) map.easeTo({ center: lngLat, duration: 450 });
+}
+
+map.on("click", (e) => {
+  if (map.getLayer("route-line")) {
+    const hits = map.queryRenderedFeatures(e.point, { layers: ["route-line"] });
+    if (hits.length) return;
+  }
+  setOrigin(e.lngLat, false);
+});
+
+map.on("load", () => {
+  map.addSource("routes", { type: "geojson", data: emptyFC() });
+  map.addLayer({
+    id: "route-halo", type: "line", source: "routes",
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: { "line-color": "#000", "line-width": 8, "line-opacity": 0.10 },
+  });
+  map.addLayer({
+    id: "route-line", type: "line", source: "routes",
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: { "line-color": ["get", "color"], "line-width": 3, "line-opacity": 0.5 },
+  });
+  map.on("click", "route-line", (e) => {
+    selectRoute(e.features[0].properties.rank - 1, false);
+  });
+  map.on("mouseenter", "route-line", () => { map.getCanvas().style.cursor = "pointer"; });
+  map.on("mouseleave", "route-line", () => { map.getCanvas().style.cursor = ""; });
+});
+
+function emptyFC() { return { type: "FeatureCollection", features: [] }; }
+
+/* ---------- controls ---------- */
+
+function fmt(n) { return Math.round(n).toLocaleString(); }
+
+function distanceText(v) {
+  return `${Number.isInteger(v) ? v : v.toFixed(1)} mi`;
+}
+
+function updateDistance() {
+  const v = parseFloat(el("distanceSlider").value);
+  state.distance = v;
+  el("distanceVal").textContent = distanceText(v);
+}
+
+function gainLabel() {
+  el("gainVal").textContent = state.gainMode === "per_mile"
+    ? `${fmt(state.gain)} ft/mi`
+    : `${fmt(state.gain)} ft`;
+}
+
+function syncGainRange() {
+  const s = el("gainSlider");
+  if (state.gainMode === "per_mile") {
+    s.min = 0; s.max = 600; s.step = 10;
+  } else {
+    s.min = 0; s.max = 12000; s.step = 100;
+  }
+  s.value = state.gain;
+  gainLabel();
+}
+
+el("distanceSlider").addEventListener("input", updateDistance);
+
+el("gainSlider").addEventListener("input", (e) => {
+  state.gain = parseFloat(e.target.value);
+  gainLabel();
+});
+
+el("gainMode").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  const mode = b.getAttribute("data-m");
+  if (mode === state.gainMode) return;
+
+  const d = Math.max(1, state.distance);
+  state.gain = Math.round(mode === "total" ? state.gain * d : state.gain / d);
+  state.gainMode = mode;
+  if (mode === "per_mile") state.gain = Math.min(600, Math.max(0, state.gain));
+  else state.gain = Math.min(12000, Math.max(0, state.gain));
+
+  [...el("gainMode").querySelectorAll("button")]
+    .forEach((x) => x.classList.toggle("on", x === b));
+  syncGainRange();
+});
+
+el("terrainSlider").addEventListener("input", (e) => {
+  const i = parseInt(e.target.value, 10);
+  state.terrain = TERRAIN[i];
+  el("terrainVal").textContent = TERRAIN_LABEL[i];
+});
+
+el("locate").addEventListener("click", () => {
+  if (!navigator.geolocation) {
+    setStatus("Location is not available in this browser.", true);
+    return;
+  }
+  setStatus("Finding your location…");
+  navigator.geolocation.getCurrentPosition(
+    (p) => {
+      setOrigin({ lng: p.coords.longitude, lat: p.coords.latitude }, true);
+      setStatus("");
+    },
+    () => setStatus("Couldn't get your location — tap the map instead.", true),
+    { enableHighAccuracy: true, timeout: 8000 }
+  );
+});
+
+/* ---------- rendering ---------- */
+
+function setStatus(msg, isErr) {
+  el("status").textContent = msg || "";
+  el("status").classList.toggle("err", !!isErr);
+}
+
+function profileSvg(profile, color) {
+  const d = profile.dist_mi, e = profile.elev_ft;
+  if (!d.length) return "";
+  const W = 300, H = 34, pad = 2;
+  const xmin = d[0], xmax = d[d.length - 1];
+  let ymin = Math.min(...e), ymax = Math.max(...e);
+  if (ymax - ymin < 1) { ymax += 1; ymin -= 1; }
+  const x = (v) => pad + (v - xmin) / (xmax - xmin) * (W - 2 * pad);
+  const y = (v) => H - pad - (v - ymin) / (ymax - ymin) * (H - 2 * pad);
+  let line = "";
+  for (let i = 0; i < d.length; i++) line += `${i ? "L" : "M"}${x(d[i]).toFixed(1)},${y(e[i]).toFixed(1)}`;
+  const area = `${line}L${x(xmax).toFixed(1)},${H - pad}L${x(xmin).toFixed(1)},${H - pad}Z`;
+  return `<svg class="prof" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <path class="area" d="${area}" fill="${color}"></path>
+    <path class="line" d="${line}" stroke="${color}"></path>
+  </svg>`;
+}
+
+function renderResults(data, secs) {
+  state.routes = data.routes;
+  state.active = -1;
+
+  const perMile = data.requested.gain_mode === "per_mile";
+  const requestedGainText = perMile
+    ? `${fmt(data.requested.gain)} ft/mi`
+    : `${fmt(data.requested_gain_ft)} ft`;
+  const maxGainText = perMile
+    ? `${fmt(data.max_gain_ft / data.requested.distance_mi)} ft/mi`
+    : `${fmt(data.max_gain_ft)} ft`;
+
+  const notes = el("notes");
+  notes.innerHTML = "";
+  if (data.origin_snap_m > 120) {
+    const km = (data.origin_snap_m / 1000).toFixed(1);
+    notes.insertAdjacentHTML("beforeend",
+      `<div class="note">Start moved ${km} km to the nearest connected network.</div>`);
+    setOrigin({ lng: data.origin[0], lat: data.origin[1] }, false);
+  }
+  if (data.capped) {
+    notes.insertAdjacentHTML("beforeend",
+      `<div class="note">Only ~${maxGainText} of gain is reachable here; showing the closest achievable.</div>`);
+  } else if (data.relaxed) {
+    notes.insertAdjacentHTML("beforeend",
+      `<div class="note">Few routes land near ${requestedGainText} here; showing the closest matches.</div>`);
+  }
+
+  const box = el("results");
+  box.innerHTML = "";
+  const n = data.routes.length;
+  const head = document.createElement("div");
+  head.className = "res-head";
+  const t = parseFloat(secs);
+  head.textContent = `${n} route${n === 1 ? "" : "s"} in ${t < 0.1 ? "<0.1" : t.toFixed(1)}s`;
+  box.appendChild(head);
+
+  for (const r of data.routes) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.dataset.rank = r.rank;
+    const gainText = perMile ? `${fmt(r.gain_per_mi)} ft/mi` : `${fmt(r.gain_ft)} ft`;
+    row.innerHTML = `
+      <div class="row-top">
+        <span class="swatch" style="background:${r.color}"></span>
+        <span class="r-dist">${r.distance_mi.toFixed(2)} mi</span>
+        <span class="r-gain">${gainText}</span>
+        <button class="gpx" title="Download GPX">GPX</button>
+      </div>
+      ${profileSvg(r.profile, r.color)}`;
+    row.querySelector(".gpx").addEventListener("click", (ev) => downloadGpx(r, ev));
+    row.addEventListener("click", () => selectRoute(r.rank - 1, true));
+    box.appendChild(row);
+  }
+
+  const fc = {
+    type: "FeatureCollection",
+    features: data.routes.map((r) => ({
+      type: "Feature",
+      properties: { rank: r.rank, color: r.color },
+      geometry: { type: "LineString", coordinates: r.geometry },
+    })),
+  };
+
+  const applyRoutes = () => {
+    const src = map.getSource("routes");
+    if (!src) return false;
+    src.setData(fc);
+    return true;
+  };
+  if (applyRoutes()) {
+    selectRoute(0, false);
+  } else {
+    map.once("load", () => {
+      if (applyRoutes()) selectRoute(0, false);
+    });
+  }
+  fitRoutes(data.routes);
+}
+
+function mapPadding() {
+  const mobile = window.matchMedia("(max-width: 760px)").matches;
+  if (mobile) {
+    return { top: 40, bottom: Math.min(window.innerHeight * 0.45, 340), left: 30, right: 30 };
+  }
+  return { top: 50, bottom: 50, left: 390, right: 50 };
+}
+
+function selectRoute(i, fly) {
+  state.active = i;
+  document.querySelectorAll(".row").forEach((r) => {
+    r.classList.toggle("active", Number(r.dataset.rank) === i + 1);
+  });
+  if (!map.getLayer("route-line")) return;
+  const isSel = ["==", ["get", "rank"], i + 1];
+  map.setPaintProperty("route-line", "line-width", ["case", isSel, 5, 2.5]);
+  map.setPaintProperty("route-line", "line-opacity", ["case", isSel, 1.0, 0.4]);
+  map.setPaintProperty("route-halo", "line-width", ["case", isSel, 10, 5]);
+  map.setPaintProperty("route-halo", "line-opacity", ["case", isSel, 0.22, 0.06]);
+  if (fly && state.routes[i]) {
+    const b = new maplibregl.LngLatBounds();
+    state.routes[i].geometry.forEach((c) => b.extend(c));
+    map.fitBounds(b, { padding: mapPadding(), duration: 500, maxZoom: 15 });
+  }
+}
+
+function fitRoutes(routes) {
+  const b = new maplibregl.LngLatBounds();
+  routes.forEach((r) => r.geometry.forEach((c) => b.extend(c)));
+  if (!b.isEmpty()) {
+    map.fitBounds(b, { padding: mapPadding(), duration: 600 });
+  }
+}
+
+function downloadGpx(r, ev) {
+  ev.stopPropagation();
+  const pts = r.geometry
+    .map(([lon, lat]) => `      <trkpt lat="${lat.toFixed(6)}" lon="${lon.toFixed(6)}"></trkpt>`)
+    .join("\n");
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Route Finder" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Route Finder — ${r.distance_mi.toFixed(2)} mi, ${fmt(r.gain_ft)} ft</name>
+    <trkseg>
+${pts}
+    </trkseg>
+  </trk>
+</gpx>
+`;
+  const url = URL.createObjectURL(new Blob([gpx], { type: "application/gpx+xml" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `route-${r.rank}-${r.distance_mi.toFixed(2)}mi-${r.gain_ft}ft.gpx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+/* ---------- submit ---------- */
+
+async function findRoutes() {
+  if (state.busy) return;
+  if (!state.origin) {
+    setStatus("Set a start first — use your location or tap the map.", true);
+    return;
+  }
+
+  state.busy = true;
+  el("go").disabled = true;
+  const t0 = performance.now();
+  const timer = setInterval(() => {
+    setStatus(`Searching… ${((performance.now() - t0) / 1000).toFixed(0)}s`);
+  }, 250);
+  setStatus("Searching…");
+
+  try {
+    const res = await fetch("/api/routes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        lat: state.origin[1],
+        lon: state.origin[0],
+        distance_mi: state.distance,
+        gain: state.gain,
+        gain_mode: state.gainMode,
+        terrain: state.terrain,
+        top_k: 5,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `Server error ${res.status}`);
+
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    if (!data.routes || !data.routes.length) {
+      el("results").innerHTML = "";
+      el("notes").innerHTML = "";
+      setStatus("No routes found here. Try a different start or distance.", true);
+      return;
+    }
+    setStatus("");
+    renderResults(data, secs);
+  } catch (err) {
+    setStatus(err.message || "Search failed.", true);
+  } finally {
+    clearInterval(timer);
+    state.busy = false;
+    el("go").disabled = false;
+  }
+}
+
+el("go").addEventListener("click", findRoutes);
+
+/* ---------- boot ---------- */
+
+async function boot() {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    try {
+      const res = await fetch("/api/meta");
+      const meta = await res.json();
+      if (meta.ready) {
+        const o = meta.default_origin;
+        map.jumpTo({ center: o, zoom: 11 });
+        setOrigin({ lng: o[0], lat: o[1] }, false);
+        return;
+      }
+    } catch (_) { /* server warming up */ }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  setStatus("Region failed to load.", true);
+}
+
+updateDistance();
+syncGainRange();
+boot();
+</script>
+</body>
+</html>

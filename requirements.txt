@@ -1,0 +1,11 @@
+osmnx>=2.0,<3
+networkx>=3.2
+numpy>=1.26
+pandas>=2.1
+geopandas>=0.14
+shapely>=2.0
+pillow>=10.0
+requests>=2.31
+pyrosm>=0.29
+fastapi>=0.110
+uvicorn[standard]>=0.29

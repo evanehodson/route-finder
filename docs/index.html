@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Route Finder</title>
+<meta name="description" content="Find out-and-back running routes shaped to your distance, gain, and terrain — anywhere in the world.">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+  :root {
+    --ink: #111417;
+    --muted: #6b7580;
+    --line: #e6e9ec;
+    --bg: rgba(255, 255, 255, 0.95);
+    --accent: #e63946;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+  #map { position: absolute; inset: 0; }
+
+  .panel {
+    position: absolute; top: 12px; left: 12px; width: 360px;
+    max-width: calc(100vw - 24px); max-height: calc(100vh - 24px);
+    overflow-y: auto; overscroll-behavior: contain;
+    background: var(--bg); backdrop-filter: blur(12px);
+    border: 1px solid rgba(0, 0, 0, 0.07); border-radius: var(--radius);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+    padding: 16px; z-index: 5;
+  }
+  .panel::-webkit-scrollbar { width: 8px; }
+  .panel::-webkit-scrollbar-thumb { background: #d7dbe0; border-radius: 99px; }
+
+  h1 { font-size: 15px; margin: 0 0 14px; letter-spacing: -0.2px; }
+
+  .field { margin-bottom: 14px; }
+  .fhead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .flabel { font-size: 11px; font-weight: 600; letter-spacing: 0.04em;
+    text-transform: uppercase; color: var(--muted); }
+  .fval { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+  input[type="range"] {
+    -webkit-appearance: none; appearance: none;
+    width: 100%; height: 24px; margin: 4px 0 0;
+    background: transparent; cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px; background: #e3e7ea; border-radius: 99px;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 18px; height: 18px; margin-top: -7px;
+    border-radius: 50%; background: var(--ink); border: 3px solid #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  }
+  input[type="range"]::-moz-range-track {
+    height: 4px; background: #e3e7ea; border-radius: 99px;
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 12px; height: 12px; border-radius: 50%; background: var(--ink);
+    border: 3px solid #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  }
+  .ticks { display: flex; justify-content: space-between; font-size: 10px;
+    color: var(--muted); margin-top: -2px; }
+
+  .unit { display: flex; gap: 4px; margin-top: 6px; }
+  .unit button {
+    border: 1px solid var(--line); background: #fff; color: var(--muted);
+    font-size: 10px; font-weight: 600; padding: 3px 7px; border-radius: 6px;
+    cursor: pointer;
+  }
+  .unit button.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+
+  .locate {
+    width: 100%; border: 1px solid var(--line); background: #fff;
+    border-radius: 10px; padding: 10px; font-size: 13px; font-weight: 600;
+    color: var(--ink); cursor: pointer; margin-bottom: 14px;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+  }
+  .locate:hover { border-color: #b9c2c8; }
+
+  .go {
+    width: 100%; border: 0; border-radius: 10px; padding: 11px;
+    font-size: 14px; font-weight: 700; cursor: pointer;
+    background: var(--ink); color: #fff;
+  }
+  .go:hover { opacity: 0.92; }
+  .go:disabled { opacity: 0.5; cursor: default; }
+
+  .status { font-size: 12px; color: var(--muted); margin-top: 10px; line-height: 1.4; }
+  .status.err { color: #b3261e; }
+
+  .notes { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+  .note { font-size: 11px; background: #fff7ec; border: 1px solid #f3ddc0;
+    border-radius: 8px; padding: 7px 9px; color: #7a4a12; line-height: 1.4; }
+
+  .results { margin-top: 4px; }
+  .res-head { font-size: 11px; color: var(--muted); padding: 10px 0 2px; }
+
+  .row {
+    padding: 10px 0; border-top: 1px solid var(--line); cursor: pointer;
+    transition: background 0.12s ease;
+  }
+  .row:first-of-type { border-top: 0; }
+  .row:hover { background: #f6f7f8; }
+  .row.active {
+    background: #f4f5f6; box-shadow: inset 3px 0 0 var(--accent);
+    border-radius: 6px; padding-left: 8px; padding-right: 6px;
+  }
+  .row-top { display: flex; align-items: center; gap: 8px; }
+  .swatch { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .r-dist { font-weight: 700; font-size: 13px;
+    font-variant-numeric: tabular-nums; }
+  .r-gain { margin-left: auto; font-weight: 600; font-size: 12px; color: #3d474e;
+    font-variant-numeric: tabular-nums; }
+  .gpx { border: 1px solid var(--line); background: #fff; color: var(--muted);
+    font-size: 9px; font-weight: 700; letter-spacing: 0.03em;
+    padding: 2px 5px; border-radius: 5px; cursor: pointer; }
+  .gpx:hover { border-color: #b9c2c8; color: var(--ink); }
+  .prof { width: 100%; height: 34px; display: block; margin-top: 6px; }
+  .prof .line { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+  .prof .area { opacity: 0.12; stroke: none; }
+
+  .foot { font-size: 10px; color: #9aa2aa; margin-top: 12px; line-height: 1.4; }
+  .foot a { color: inherit; }
+
+  @media (max-width: 760px) {
+    .panel {
+      top: auto; bottom: 0; left: 0; right: 0; width: auto; max-width: none;
+      max-height: 62vh; border-radius: 18px 18px 0 0;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <h1>Route Finder</h1>
+
+  <button class="locate" id="locate">◎ Use my location</button>
+
+  <div class="field">
+    <div class="fhead"><span class="flabel">Distance</span><span class="fval" id="distanceVal">8 mi</span></div>
+    <input type="range" id="distanceSlider" min="1" max="30" step="0.5" value="8">
+  </div>
+
+  <div class="field">
+    <div class="fhead"><span class="flabel">Vertical gain</span><span class="fval" id="gainVal">400 ft/mi</span></div>
+    <input type="range" id="gainSlider" min="0" max="600" step="10" value="400">
+    <div class="unit" id="gainMode">
+      <button data-m="per_mile" class="on">ft/mi</button>
+      <button data-m="total">ft total</button>
+    </div>
+  </div>
+
+  <div class="field">
+    <div class="fhead"><span class="flabel">Terrain</span><span class="fval" id="terrainVal">In-between</span></div>
+    <input type="range" id="terrainSlider" min="0" max="2" step="1" value="1">
+    <div class="ticks"><span>Rolling</span><span>Big climb</span></div>
+  </div>
+
+  <button class="go" id="go">Find routes</button>
+  <div class="status" id="status"></div>
+  <div class="notes" id="notes"></div>
+  <div class="results" id="results"></div>
+
+  <div class="foot">Routing data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors · Elevation: Mapzen Terrarium</div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
