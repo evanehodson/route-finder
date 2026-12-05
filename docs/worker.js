@@ -100,8 +100,8 @@ async function handleFind(req, progress) {
 
   progress("Searching out-and-back routes…");
   const maxExpansions = Math.min(
-    4_000_000,
-    Math.max(800_000, Math.round(distanceMi * 140_000))
+    6_000_000,
+    Math.max(2_000_000, Math.round(distanceMi * 600_000))
   );
   const search = boundedSearch(g, snap.node, targetOut, {
     tol: 0.08,
@@ -112,8 +112,12 @@ async function handleFind(req, progress) {
   });
 
   if (!search.candidates.length) {
+    const foundMi = (2 * search.maxAliveDist) / MI_TO_M;
+    const detail = foundMi > 0.2
+      ? ` Only about ${foundMi.toFixed(1)} mi round trip is reachable here.`
+      : "";
     throw new Error(
-      "No route reaches that distance from this start. Try a shorter distance or a different start."
+      `No route reaches that distance from this start.${detail} Try a shorter distance or a different start.`
     );
   }
 
@@ -749,7 +753,7 @@ function boundedSearch(g, origin, targetOut, opts) {
   const L = new LabelStore();
   const perNode = new Array(g.n).fill(null);
   const heap = new MinHeap();
-  const candidates = [];
+  let candidates = [];
 
   const originId = L.add(origin, 0, 0, -1);
   perNode[origin] = [originId];
@@ -805,12 +809,29 @@ function boundedSearch(g, origin, targetOut, opts) {
     }
   }
 
+  // A label is a valid turnaround as soon as it is inside the band, even if
+  // the expansion budget ran out before the heap popped it. Merge any of those
+  // that are still alive so a capped search doesn't falsely report "no route".
+  let maxAliveDist = 0;
+  const seen = new Uint8Array(L.size);
+  for (let i = 0; i < candidates.length; i++) seen[candidates[i]] = 1;
+  for (let i = 0; i < L.size; i++) {
+    if (!L.alive[i]) continue;
+    const d = L.dist[i];
+    if (d > maxAliveDist) maxAliveDist = d;
+    if (d >= lo && d <= hi && !seen[i]) {
+      seen[i] = 1;
+      candidates.push(i);
+    }
+  }
+
   return {
     labels: L,
     candidates,
     expansions,
     hitCap,
     labelCount: L.size,
+    maxAliveDist,
   };
 }
 
@@ -1034,24 +1055,35 @@ function rankRoutes(routes, L, opts) {
 
   const selected = [];
   const cores = [];
-  for (const r of feasible) {
-    const nodes = L.pathNodes(r.lid);
-    if (!nodes || nodes.length < 2) continue;
-    const core = new Set(nodes.slice(Math.floor(nodes.length / 4)));
-    if (!core.size) continue;
-    let dup = false;
-    for (const prev of cores) {
-      let inter = 0;
-      for (const x of core) if (prev.has(x)) inter++;
-      if (inter / core.size > 0.55) {
-        dup = true;
-        break;
+  const picked = new Set();
+
+  // First pass keeps truly distinct routes. If the network funnels everything
+  // along the same corridor, relax the overlap limit in stages instead of
+  // returning only two or three results.
+  const thresholds = [0.55, 0.72, 0.88, 1.0];
+  outer:
+  for (const threshold of thresholds) {
+    for (const r of feasible) {
+      if (picked.has(r.lid)) continue;
+      const nodes = L.pathNodes(r.lid);
+      if (!nodes || nodes.length < 2) continue;
+      const core = new Set(nodes.slice(Math.floor(nodes.length / 4)));
+      if (!core.size) continue;
+      let dup = false;
+      for (const prev of cores) {
+        let inter = 0;
+        for (const x of core) if (prev.has(x)) inter++;
+        if (inter / core.size > threshold) {
+          dup = true;
+          break;
+        }
       }
+      if (dup) continue;
+      picked.add(r.lid);
+      cores.push(core);
+      selected.push(r);
+      if (selected.length >= opts.topK) break outer;
     }
-    if (dup) continue;
-    cores.push(core);
-    selected.push(r);
-    if (selected.length >= opts.topK) break;
   }
 
   return {
