@@ -22,7 +22,8 @@ const state = {
 
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
-const WORKER_URL = "worker.js";
+// Bump the version whenever worker.js changes so browsers fetch the new code.
+const WORKER_URL = "worker.js?v=3";
 
 const el = (id) => document.getElementById(id);
 
