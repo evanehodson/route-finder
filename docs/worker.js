@@ -13,6 +13,12 @@ const TILE_SIZE = 256;
 const TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
 const PALETTE = ["#e63946", "#1d3557", "#2a9d8f", "#f4a261", "#8338ec", "#06d6a0", "#ef476f"];
 
+function routeColor(i) {
+  if (i < PALETTE.length) return PALETTE[i];
+  const hue = Math.round((i * 137.508) % 360);
+  return `hsl(${hue} 62% 46%)`;
+}
+
 const MIN_CLIMB_M = 30.0 / FT_PER_M;
 const MIN_DESCENT_M = 20.0 / FT_PER_M;
 
@@ -57,7 +63,7 @@ async function handleFind(req, progress) {
   const gain = Number(req.gain);
   const gainMode = req.gainMode === "total" ? "total" : "per_mile";
   const terrain = ["rolling", "mixed", "climb"].includes(req.terrain) ? req.terrain : "mixed";
-  const topK = Math.max(1, Math.min(10, Number(req.topK) || 5));
+  const maxRoutes = Math.max(1, Math.min(300, Number(req.maxRoutes) || 200));
 
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(distanceMi)) {
     throw new Error("Invalid search parameters.");
@@ -135,7 +141,7 @@ async function handleFind(req, progress) {
     overGainTolerance: 0.35,
     overGainPenalty: 0.3,
     weights: [0.55, 0.30, 0.15],
-    topK,
+    maxRoutes,
     minFeasible: 25,
   });
 
@@ -146,7 +152,7 @@ async function handleFind(req, progress) {
     const extra = routeShape(g, outNodes, r.gainM);
     outRoutes.push({
       rank: i + 1,
-      color: PALETTE[i % PALETTE.length],
+      color: routeColor(i),
       distance_mi: round(r.distanceM / MI_TO_M, 2),
       gain_ft: Math.round(r.gainM * FT_PER_M),
       gain_per_mi: Math.round((r.gainM * FT_PER_M) / Math.max(0.01, r.distanceM / MI_TO_M)),
@@ -170,6 +176,7 @@ async function handleFind(req, progress) {
     },
     capped: ranked.capped,
     relaxed: ranked.relaxed,
+    truncated: ranked.truncated,
     effective_gain_ft: Math.round(ranked.effectiveGainM * FT_PER_M),
     requested_gain_ft: Math.round(targetGainTotalM * FT_PER_M),
     max_gain_ft: Math.round(ranked.maxGainM * FT_PER_M),
@@ -1056,11 +1063,14 @@ function rankRoutes(routes, L, opts) {
   const selected = [];
   const cores = [];
   const picked = new Set();
+  let truncated = false;
 
-  // First pass keeps truly distinct routes. If the network funnels everything
-  // along the same corridor, relax the overlap limit in stages instead of
-  // returning only two or three results.
-  const thresholds = [0.55, 0.72, 0.88, 1.0];
+  // Keep every route that survives overlap pruning. The staged thresholds add
+  // more distinct options first, then still-different routes that share a
+  // corridor. Anything overlapping an already-selected route by more than 88%
+  // is considered a duplicate and pruned.
+  const thresholds = [0.55, 0.72, 0.88];
+  const maxRoutes = Math.max(1, opts.maxRoutes || 200);
   outer:
   for (const threshold of thresholds) {
     for (const r of feasible) {
@@ -1079,10 +1089,13 @@ function rankRoutes(routes, L, opts) {
         }
       }
       if (dup) continue;
+      if (selected.length >= maxRoutes) {
+        truncated = true;
+        break outer;
+      }
       picked.add(r.lid);
       cores.push(core);
       selected.push(r);
-      if (selected.length >= opts.topK) break outer;
     }
   }
 
@@ -1093,6 +1106,7 @@ function rankRoutes(routes, L, opts) {
     effectiveGainM: effective,
     maxGainM: maxGain,
     nFeasible: feasible.length,
+    truncated,
   };
 }
 

@@ -23,7 +23,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=3";
+const WORKER_URL = "worker.js?v=4";
 
 const el = (id) => document.getElementById(id);
 
@@ -271,6 +271,10 @@ function renderResults(data, secs) {
     notes.insertAdjacentHTML("beforeend",
       `<div class="note">Some elevation tiles were unavailable; gain may be underestimated.</div>`);
   }
+  if (data.truncated) {
+    notes.insertAdjacentHTML("beforeend",
+      `<div class="note">Showing the first ${data.routes.length} routes; more passed pruning.</div>`);
+  }
 
   const box = el("results");
   box.innerHTML = "";
@@ -365,10 +369,11 @@ function selectRoute(i, fly) {
   updateEndpoints(state.routes[i]);
   if (!map.getLayer("route-line")) return;
   const isSel = ["==", ["get", "rank"], i + 1];
+  const many = state.routes.length > 12;
   map.setPaintProperty("route-line", "line-width", ["case", isSel, 5, 2.5]);
-  map.setPaintProperty("route-line", "line-opacity", ["case", isSel, 1.0, 0.4]);
+  map.setPaintProperty("route-line", "line-opacity", ["case", isSel, 1.0, many ? 0.22 : 0.4]);
   map.setPaintProperty("route-halo", "line-width", ["case", isSel, 10, 5]);
-  map.setPaintProperty("route-halo", "line-opacity", ["case", isSel, 0.22, 0.06]);
+  map.setPaintProperty("route-halo", "line-opacity", ["case", isSel, 0.22, many ? 0.04 : 0.06]);
   if (fly && state.routes[i]) {
     const b = new maplibregl.LngLatBounds();
     state.routes[i].geometry.forEach((c) => b.extend(c));
@@ -492,7 +497,6 @@ async function findRoutes() {
     gain: state.gain,
     gainMode: state.gainMode,
     terrain: state.terrain,
-    topK: 5,
   });
 }
 
