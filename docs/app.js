@@ -23,7 +23,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=5";
+const WORKER_URL = "worker.js?v=8";
 
 const el = (id) => document.getElementById(id);
 
@@ -120,12 +120,10 @@ function clearResults() {
   el("notes").innerHTML = "";
   const src = map.getSource("routes");
   if (src) src.setData(emptyFC());
-  const endSrc = map.getSource("endpoints");
-  if (endSrc) endSrc.setData(emptyFC());
 }
 
 map.on("click", (e) => {
-  const clickable = ["route-line", "endpoint-halo", "endpoint-dot"].filter((id) => map.getLayer(id));
+  const clickable = ["route-line"].filter((id) => map.getLayer(id));
   if (clickable.length) {
     const hits = map.queryRenderedFeatures(e.point, { layers: clickable });
     if (hits.length) return;
@@ -147,29 +145,6 @@ function addRouteLayers() {
     id: "route-line", type: "line", source: "routes",
     layout: { "line-cap": "round", "line-join": "round" },
     paint: { "line-color": ["get", "color"], "line-width": 3, "line-opacity": 0.5 },
-  });
-
-  map.addSource("endpoints", { type: "geojson", data: emptyFC() });
-  map.addLayer({
-    id: "endpoint-halo", type: "circle", source: "endpoints",
-    paint: {
-      "circle-radius": 9, "circle-color": "#fff", "circle-opacity": 0.95,
-      "circle-stroke-width": 3, "circle-stroke-color": ["get", "color"],
-    },
-  });
-  map.addLayer({
-    id: "endpoint-dot", type: "circle", source: "endpoints",
-    paint: { "circle-radius": 4.5, "circle-color": ["get", "color"] },
-  });
-  map.addLayer({
-    id: "endpoint-label", type: "symbol", source: "endpoints",
-    layout: {
-      "text-field": ["get", "label"], "text-size": 11,
-      "text-offset": [0, 1.5], "text-anchor": "top", "text-allow-overlap": true,
-    },
-    paint: {
-      "text-color": "#111417", "text-halo-color": "#ffffff", "text-halo-width": 2,
-    },
   });
 
   map.on("click", "route-line", (e) => {
@@ -403,37 +378,11 @@ function mapPadding() {
   return { top: 50, bottom: 50, left: 390, right: 50 };
 }
 
-function updateEndpoints(route) {
-  const src = map.getSource("endpoints");
-  if (!src) return;
-  if (!route || !route.geometry || !route.geometry.length) {
-    src.setData(emptyFC());
-    return;
-  }
-  const start = route.geometry[0];
-  src.setData({
-    type: "FeatureCollection",
-    features: [
-      {
-        type: "Feature",
-        properties: { label: "Start", color: "#111417" },
-        geometry: { type: "Point", coordinates: start },
-      },
-      {
-        type: "Feature",
-        properties: { label: "End", color: route.color },
-        geometry: { type: "Point", coordinates: route.turnaround },
-      },
-    ],
-  });
-}
-
 function selectRoute(i, fly) {
   state.active = i;
   document.querySelectorAll(".row").forEach((r) => {
     r.classList.toggle("active", Number(r.dataset.rank) === i + 1);
   });
-  updateEndpoints(state.routes[i]);
   if (!map.getLayer("route-line")) return;
   const isSel = ["==", ["get", "rank"], i + 1];
   const many = state.routes.length > 12;
@@ -462,7 +411,7 @@ function downloadGpx(r, ev) {
   const end = r.turnaround;
   const wpts =
     `  <wpt lat="${start[1].toFixed(6)}" lon="${start[0].toFixed(6)}"><name>Start</name></wpt>\n` +
-    `  <wpt lat="${end[1].toFixed(6)}" lon="${end[0].toFixed(6)}"><name>End</name></wpt>\n`;
+    `  <wpt lat="${end[1].toFixed(6)}" lon="${end[0].toFixed(6)}"><name>Far point</name></wpt>\n`;
   const pts = r.geometry
     .map(([lon, lat]) => `      <trkpt lat="${lat.toFixed(6)}" lon="${lon.toFixed(6)}"></trkpt>`)
     .join("\n");

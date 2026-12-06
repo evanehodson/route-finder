@@ -130,7 +130,7 @@ async function handleFind(req, progress) {
   const targetGainTotalFt = gainMode === "per_mile" ? gain * distanceMi : gain;
   const targetGainTotalM = targetGainTotalFt / FT_PER_M;
 
-  progress("Searching out-and-back routes…");
+  progress("Searching routes…");
   const searchStart = Date.now();
   const maxExpansions = Math.min(
     6_000_000,
@@ -143,8 +143,15 @@ async function handleFind(req, progress) {
     dedupG: 6,
     maxExpansions,
   });
+  const searchDone = Date.now();
 
-  if (!search.candidates.length) {
+  progress("Scoring routes…");
+  const routes = buildRouteRecords(g, search, snap.node, {
+    targetDistanceM,
+    tol: 0.08,
+  });
+  const scoreDone = Date.now();
+  if (!routes.length) {
     const foundMi = (2 * search.maxAliveDist) / MI_TO_M;
     const detail = foundMi > 0.2
       ? ` Only about ${foundMi.toFixed(1)} mi round trip is reachable here.`
@@ -152,12 +159,6 @@ async function handleFind(req, progress) {
     throw new Error(
       `No route reaches that distance from this start.${detail} Try a shorter distance or a different start.`
     );
-  }
-
-  progress("Scoring routes…");
-  const routes = buildRouteRecords(g, search.labels, search.candidates);
-  if (!routes.length) {
-    throw new Error("No usable routes found here. Try a different start or distance.");
   }
 
   const ranked = rankRoutes(routes, search.labels, {
@@ -171,26 +172,28 @@ async function handleFind(req, progress) {
     maxRoutes,
     minFeasible: 25,
   });
+  const rankDone = Date.now();
 
   const outRoutes = [];
   for (let i = 0; i < ranked.routes.length; i++) {
     const r = ranked.routes[i];
-    const outNodes = search.labels.pathNodes(r.lid);
-    const extra = routeShape(g, outNodes, r.gainM);
+    const outNodes = r.nodes;
+    const extra = routeShape(g, outNodes, r.gainM, false);
+    // A midpoint of the walk is a sensible marker for the furthest point
+    // reached, even though the route closes back at the start.
+    const farNode = outNodes[Math.floor((outNodes.length - 1) / 2)];
     outRoutes.push({
       rank: i + 1,
       color: routeColor(i),
       distance_mi: round(r.distanceM / MI_TO_M, 2),
       gain_ft: Math.round(r.gainM * FT_PER_M),
       gain_per_mi: Math.round((r.gainM * FT_PER_M) / Math.max(0.01, r.distanceM / MI_TO_M)),
-      turnaround: [
-        round(g.lon[outNodes[outNodes.length - 1]], 6),
-        round(g.lat[outNodes[outNodes.length - 1]], 6),
-      ],
+      turnaround: [round(g.lon[farNode], 6), round(g.lat[farNode], 6)],
       geometry: extra.geometry,
       profile: extra.profile,
     });
   }
+  const shapeDone = Date.now();
 
   return {
     origin: [round(g.lon[snap.node], 6), round(g.lat[snap.node], 6)],
@@ -223,8 +226,11 @@ async function handleFind(req, progress) {
       n_edges: g.edgeCount,
       timing: {
         ...(region.timing || {}),
-        searchMs: Date.now() - searchStart,
-        findMs: Date.now() - findStart,
+        searchMs: searchDone - searchStart,
+        scoreMs: scoreDone - searchDone,
+        rankMs: rankDone - scoreDone,
+        shapeMs: shapeDone - rankDone,
+        findMs: shapeDone - findStart,
       },
     },
     routes: outRoutes,
@@ -1320,6 +1326,7 @@ function boundedSearch(g, origin, targetOut, opts) {
   return {
     labels: L,
     candidates,
+    perNode,
     expansions,
     hitCap,
     labelCount: L.size,
@@ -1345,17 +1352,178 @@ function capLabels(ids, L, maxN) {
 
 /* ---------- route profiling ---------- */
 
-function buildRouteRecords(g, L, candidates) {
-  const picked = sampleCandidates(candidates, L, 3000);
+// A closed route starts and ends at the origin. Pairing two distinct paths to
+// the same node yields a loop or lollipop; pairing a path with itself is the
+// classic out-and-back. Fundamental cycles from a shortest-path tree add loops
+// that the multi-label search may prune. This is what lets the app return any
+// closed topology that hits the distance/gain criteria.
+function closedRouteNodes(L, i, j) {
+  const nodes = L.pathNodes(i);
+  const back = L.pathNodes(j);
+  for (let k = back.length - 2; k >= 0; k--) nodes.push(back[k]);
+  return nodes;
+}
+
+function treePath(parent, node) {
+  const out = [];
+  let x = node;
+  while (x !== -1) {
+    out.push(x);
+    x = parent[x];
+  }
+  out.reverse();
+  return out;
+}
+
+function treeCycleNodes(parent, u, v) {
+  const nodes = treePath(parent, u);
+  const back = treePath(parent, v);
+  nodes.push(v);
+  for (let k = back.length - 2; k >= 0; k--) nodes.push(back[k]);
+  return nodes;
+}
+
+function buildRouteRecords(g, search, origin, opts) {
+  const pairRoutes = buildPairRouteRecords(g, search.labels, search.perNode, opts, 1500);
+  const loopRoutes = buildFundamentalLoopRecords(g, origin, opts, 1500);
+  return sampleByGainDistance(pairRoutes.concat(loopRoutes), 3000);
+}
+
+function buildPairRouteRecords(g, L, perNode, opts, maxN) {
+  const target = opts.targetDistanceM;
+  const tol = opts.tol;
+  const lo = target * (1 - tol);
+  const hi = target * (1 + tol);
+  const halfHi = (target / 2) * (1 + tol);
+  const minHalf = Math.max(0, lo - halfHi);
+
+  // Pass 1: count the pairs that land in the distance band.
+  let total = 0;
+  for (let v = 0; v < perNode.length; v++) {
+    const ids = perNode[v];
+    if (!ids || !ids.length) continue;
+    for (let a = 0; a < ids.length; a++) {
+      const da = L.dist[ids[a]];
+      if (da < minHalf || da > halfHi) continue;
+      for (let b = a; b < ids.length; b++) {
+        const db = L.dist[ids[b]];
+        const sum = b === a ? 2 * da : da + db;
+        if (sum >= lo && sum <= hi) total++;
+      }
+    }
+  }
+  if (!total) return [];
+
+  // Pass 2: collect a bounded, evenly spaced sample so a dense city can't blow
+  // up memory with millions of pairs.
+  const MAX_COLLECT = 200000;
+  const stride = Math.max(1, Math.floor(total / MAX_COLLECT));
+  const pairs = [];
+  let seen = 0;
+  for (let v = 0; v < perNode.length; v++) {
+    const ids = perNode[v];
+    if (!ids || !ids.length) continue;
+    for (let a = 0; a < ids.length; a++) {
+      const da = L.dist[ids[a]];
+      if (da < minHalf || da > halfHi) continue;
+      for (let b = a; b < ids.length; b++) {
+        const db = L.dist[ids[b]];
+        const sum = b === a ? 2 * da : da + db;
+        if (sum < lo || sum > hi) continue;
+        if (seen++ % stride !== 0) continue;
+        pairs.push({
+          i: ids[a],
+          j: ids[b],
+          distanceM: sum,
+          estimateM: L.gain[ids[a]] + L.gain[ids[b]],
+        });
+      }
+    }
+  }
+
+  const picked = sampleByGainDistance(pairs, maxN);
+  for (const p of picked) {
+    p.key = `p:${p.i}:${p.j}`;
+    p.nodes = closedRouteNodes(L, p.i, p.j);
+  }
+  return profileCandidates(g, picked);
+}
+
+// One plain Dijkstra to the target distance, then every non-tree edge closes a
+// loop (tree path to u, the edge, tree path back from v). This finds rings and
+// lollipops even when two branches have nearly identical distance and gain and
+// would otherwise be deduplicated by the multi-label search.
+function buildFundamentalLoopRecords(g, origin, opts, maxN) {
+  const target = opts.targetDistanceM;
+  const tol = opts.tol;
+  const lo = target * (1 - tol);
+  const hi = target * (1 + tol);
+  const reach = hi + 50;
+
+  const dist = new Float64Array(g.n).fill(Infinity);
+  const parent = new Int32Array(g.n).fill(-1);
+  const treeGain = new Float32Array(g.n);
+  const heap = new MinHeap();
+  dist[origin] = 0;
+  heap.push(0, origin);
+  while (heap.size) {
+    const [d, u] = heap.pop();
+    if (d > dist[u] + 1e-6) continue;
+    if (d > reach) break;
+    const end = g.indptr[u + 1];
+    for (let p = g.indptr[u]; p < end; p++) {
+      const v = g.to[p];
+      const nd = d + g.length[p];
+      if (nd > reach) continue;
+      if (nd < dist[v] - 1e-6) {
+        dist[v] = nd;
+        parent[v] = u;
+        treeGain[v] = treeGain[u] + Math.abs(g.delev[p]);
+        heap.push(nd, v);
+      }
+    }
+  }
+
+  const cand = [];
+  for (let u = 0; u < g.n; u++) {
+    if (!Number.isFinite(dist[u])) continue;
+    const end = g.indptr[u + 1];
+    for (let p = g.indptr[u]; p < end; p++) {
+      const v = g.to[p];
+      if (v <= u) continue;
+      if (!Number.isFinite(dist[v])) continue;
+      if (parent[v] === u || parent[u] === v) continue;
+      const cycleLen = dist[u] + g.length[p] + dist[v];
+      if (cycleLen < lo || cycleLen > hi) continue;
+      cand.push({
+        u,
+        v,
+        distanceM: cycleLen,
+        estimateM: treeGain[u] + treeGain[v] + Math.abs(g.delev[p]),
+      });
+    }
+  }
+  if (!cand.length) return [];
+
+  const picked = sampleByGainDistance(cand, maxN);
+  for (const c of picked) {
+    c.key = `l:${c.u}:${c.v}`;
+    c.nodes = treeCycleNodes(parent, c.u, c.v);
+  }
+  return profileCandidates(g, picked);
+}
+
+function profileCandidates(g, candidates) {
   const routes = [];
-  for (const lid of picked) {
-    const nodes = L.pathNodes(lid);
-    if (nodes.length < 2) continue;
-    const metrics = profileMetrics(g, nodes, 2 * L.dist[lid]);
+  for (const c of candidates) {
+    if (!c.nodes || c.nodes.length < 3) continue;
+    const metrics = profileMetrics(g, c.nodes, c.distanceM, false);
     if (!metrics) continue;
     routes.push({
-      lid,
-      distanceM: 2 * L.dist[lid],
+      key: c.key,
+      nodes: c.nodes,
+      distanceM: c.distanceM,
+      estimateM: metrics.gainM,
       gainM: metrics.gainM,
       gainPerM: metrics.gainM / Math.max(1, metrics.distanceM),
       nEff: metrics.nEff,
@@ -1365,39 +1533,39 @@ function buildRouteRecords(g, L, candidates) {
   return routes;
 }
 
-function sampleCandidates(candidates, L, maxN) {
-  const n = candidates.length;
-  if (n <= maxN) return candidates;
+function sampleByGainDistance(items, maxN) {
+  const n = items.length;
+  if (n <= maxN) return items;
 
-  const gains = new Float64Array(n);
-  for (let i = 0; i < n; i++) gains[i] = L.gain[candidates[i]];
   const order = Array.from({ length: n }, (_, i) => i);
-  order.sort((a, b) => gains[a] - gains[b]);
+  order.sort((a, b) => items[a].estimateM - items[b].estimateM);
 
   const bins = 20;
   const perBin = Math.max(1, Math.floor(maxN / bins));
-  const picked = [];
+  const out = [];
 
   for (let b = 0; b < bins; b++) {
     const start = Math.floor((b * n) / bins);
     const end = Math.floor(((b + 1) * n) / bins);
     const idx = order.slice(start, end);
     if (!idx.length) continue;
-    idx.sort((a, b) => L.dist[candidates[a]] - L.dist[candidates[b]]);
+    idx.sort((a, b) => items[a].distanceM - items[b].distanceM);
     const take = Math.min(perBin, idx.length);
     for (let j = 0; j < take; j++) {
       const pos = take === 1 ? 0 : Math.round((j * (idx.length - 1)) / (take - 1));
-      picked.push(candidates[idx[pos]]);
+      out.push(items[idx[pos]]);
     }
   }
-  return picked;
+  return out;
 }
 
-function profileMetrics(g, nodes, distanceM) {
+function profileMetrics(g, nodes, distanceM, mirror = true) {
   const m = nodes.length;
-  const series = new Float64Array(2 * m - 1);
+  const series = new Float64Array(mirror ? 2 * m - 1 : m);
   for (let i = 0; i < m; i++) series[i] = g.elev[nodes[i]];
-  for (let i = m - 2, j = m; i >= 0; i--, j++) series[j] = g.elev[nodes[i]];
+  if (mirror) {
+    for (let i = m - 2, j = m; i >= 0; i--, j++) series[j] = g.elev[nodes[i]];
+  }
 
   let gain = 0;
   for (let i = 1; i < series.length; i++) {
@@ -1450,7 +1618,7 @@ function segmentClimbs(elev, minGain, minDescent) {
   return climbs;
 }
 
-function routeShape(g, nodes, gainM) {
+function routeShape(g, nodes, gainM, mirror = true) {
   const m = nodes.length;
   const outElev = new Float64Array(m);
   const outDist = new Float64Array(m);
@@ -1463,15 +1631,18 @@ function routeShape(g, nodes, gainM) {
   }
   const total = outDist[m - 1];
 
-  const d = new Float64Array(2 * m - 1);
-  const e = new Float64Array(2 * m - 1);
+  const len = mirror ? 2 * m - 1 : m;
+  const d = new Float64Array(len);
+  const e = new Float64Array(len);
   for (let i = 0; i < m; i++) {
     d[i] = outDist[i];
     e[i] = outElev[i];
   }
-  for (let i = m - 2, j = m; i >= 0; i--, j++) {
-    d[j] = total + (total - outDist[i]);
-    e[j] = outElev[i];
+  if (mirror) {
+    for (let i = m - 2, j = m; i >= 0; i--, j++) {
+      d[j] = total + (total - outDist[i]);
+      e[j] = outElev[i];
+    }
   }
 
   const profIdx = sampleIndices(d.length, 140);
@@ -1482,14 +1653,16 @@ function routeShape(g, nodes, gainM) {
 
   const coords = [];
   for (let i = 0; i < m; i++) coords.push([g.lon[nodes[i]], g.lat[nodes[i]]]);
-  for (let i = m - 2; i >= 0; i--) coords.push([g.lon[nodes[i]], g.lat[nodes[i]]]);
+  if (mirror) {
+    for (let i = m - 2; i >= 0; i--) coords.push([g.lon[nodes[i]], g.lat[nodes[i]]]);
+  }
   const geomIdx = sampleIndices(coords.length, 700);
   const geometry = geomIdx.map((i) => [
     Math.round(coords[i][0] * 1e6) / 1e6,
     Math.round(coords[i][1] * 1e6) / 1e6,
   ]);
 
-  return { profile, geometry, distanceM: 2 * total, gainM };
+  return { profile, geometry, distanceM: mirror ? 2 * total : total, gainM };
 }
 
 function sampleIndices(n, max) {
@@ -1559,8 +1732,8 @@ function rankRoutes(routes, L, opts) {
   outer:
   for (const threshold of thresholds) {
     for (const r of feasible) {
-      if (picked.has(r.lid)) continue;
-      const nodes = L.pathNodes(r.lid);
+      if (picked.has(r.key)) continue;
+      const nodes = r.nodes;
       if (!nodes || nodes.length < 2) continue;
       const core = new Set(nodes.slice(Math.floor(nodes.length / 4)));
       if (!core.size) continue;
@@ -1578,7 +1751,7 @@ function rankRoutes(routes, L, opts) {
         truncated = true;
         break outer;
       }
-      picked.add(r.lid);
+      picked.add(r.key);
       cores.push(core);
       selected.push(r);
     }

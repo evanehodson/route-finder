@@ -1,6 +1,6 @@
 # Route Finder
 
-Find **out-and-back running routes** shaped to what you actually want:
+Find **closed running routes** shaped to what you actually want:
 
 - a **distance** (round trip, miles)
 - a **vertical gain** (per mile or total)
@@ -44,13 +44,17 @@ The deployable site lives in [`docs/`](docs/):
 3. **Region cache** — the built graph (nodes, edges, elevation) is stored in
    IndexedDB (up to 4 regions, 30 days), so repeat searches and reloads skip
    both the Overpass download and the elevation sampling.
-4. **Search** — the same bounded multi-label Dijkstra as the Python engine:
-   labels carry `(distance, gain)`, gain is `Σ|Δelev|` on the outbound leg, and
-   the search traverses the whole turnaround band.
+4. **Search** — a bounded multi-label Dijkstra explores the walkable network.
+   Labels carry `(distance, gain)`, where gain is `Σ|Δelev|`. Closed routes are
+   built two ways: pairing two distinct labels that reach the same node (a loop
+   or lollipop) or a label with itself (a classic out-and-back), plus fundamental
+   cycles from a shortest-path tree so genuine loops are found even when two
+   branches look nearly identical. Any closed topology that hits the distance
+   and gain band is fair game.
 5. **Ranking** — distance, then asymmetric gain error, then terrain position.
    Unreachable gain is capped to the closest achievable and reported in the UI.
 6. **Results** — distance + gain in the selected unit, elevation profile, map
-   line, and GPX download.
+   line, and GPX download. Every route starts and ends at the same point.
 
 ### Deploy to GitHub Pages
 
@@ -102,7 +106,8 @@ the fastest repeated searches for one region.
    For an out-and-back the return climbs exactly what the outbound descended, so
    total route gain is that same `Σ|Δelev|` — additive and prunable.
    The search traverses the whole turnaround band (target ± tolerance) rather
-   than stopping at its near edge.
+   than stopping at its near edge. (The Python engine is still out-and-back only;
+   the static worker adds loops and lollipops.)
 5. **Profile** — mirror the outbound nodes into a full out-and-back elevation
    series, segment climbs with a prominence rule (30 ft climb / 20 ft descent),
    and compute `N_eff` and `largest_share`.
@@ -192,7 +197,8 @@ gain identity, normalization, and ranking behavior. They need no OSM data.
 
 ## Status / limits
 
-- **Out-and-back only.** Loops are deferred.
+- **Static app supports any closed topology** — loops, lollipops, and
+  out-and-backs. The Python engine is still out-and-back only.
 - **Python server: one region per process.** Switch by editing `.env` (or
   `ROUTE_PBF` / `ROUTE_BBOX` / `ROUTE_ORIGIN`) and restarting.
 - **Static app: one network fetch per area.** The worker caches the last graph;
