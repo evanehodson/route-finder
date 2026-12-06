@@ -23,7 +23,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=4";
+const WORKER_URL = "worker.js?v=5";
 
 const el = (id) => document.getElementById(id);
 
@@ -41,6 +41,60 @@ let originMarker = null;
 /* ---------- map ---------- */
 
 function emptyFC() { return { type: "FeatureCollection", features: [] }; }
+
+// Subtle topo tint + shaded relief from the same free Terrarium tiles the
+// worker uses for elevation. Inserted under roads and labels so the basemap
+// stays readable.
+function addTerrainRelief() {
+  if (map.getSource("rf-terrain-dem")) return;
+
+  map.addSource("rf-terrain-dem", {
+    type: "raster-dem",
+    tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
+    tileSize: 256,
+    encoding: "terrarium",
+    minzoom: 0,
+    maxzoom: 15,
+    attribution: "Elevation: Mapzen Terrarium",
+  });
+
+  const layers = map.getStyle().layers || [];
+  const beforeId =
+    (layers.find((l) => l.type === "line") || layers.find((l) => l.type === "symbol") || {}).id;
+
+  map.addLayer({
+    id: "rf-terrain-color",
+    type: "color-relief",
+    source: "rf-terrain-dem",
+    paint: {
+      "color-relief-opacity": 1,
+      "color-relief-color": [
+        "interpolate", ["linear"], ["elevation"],
+        -100, "rgba(0,0,0,0)",
+        1, "rgba(0,0,0,0)",
+        40, "rgba(126,156,96,0.16)",
+        300, "rgba(184,194,118,0.24)",
+        800, "rgba(216,192,138,0.30)",
+        1500, "rgba(198,160,118,0.34)",
+        2500, "rgba(214,199,184,0.38)",
+        4000, "rgba(245,245,245,0.42)",
+      ],
+    },
+  }, beforeId);
+
+  map.addLayer({
+    id: "rf-terrain-hillshade",
+    type: "hillshade",
+    source: "rf-terrain-dem",
+    paint: {
+      "hillshade-exaggeration": 0.4,
+      "hillshade-shadow-color": "rgba(46,38,28,0.5)",
+      "hillshade-highlight-color": "rgba(255,255,255,0.32)",
+      "hillshade-accent-color": "rgba(107,95,77,0.28)",
+      "hillshade-illumination-direction": 315,
+    },
+  }, beforeId);
+}
 
 function setOrigin(lngLat, fly, keepResults) {
   state.origin = [lngLat.lng, lngLat.lat];
@@ -80,7 +134,9 @@ map.on("click", (e) => {
   setStatus("");
 });
 
-map.on("load", () => {
+function addRouteLayers() {
+  if (map.getSource("routes")) return;
+
   map.addSource("routes", { type: "geojson", data: emptyFC() });
   map.addLayer({
     id: "route-halo", type: "line", source: "routes",
@@ -121,7 +177,18 @@ map.on("load", () => {
   });
   map.on("mouseenter", "route-line", () => { map.getCanvas().style.cursor = "pointer"; });
   map.on("mouseleave", "route-line", () => { map.getCanvas().style.cursor = ""; });
-});
+}
+
+function setupMapLayers() {
+  addTerrainRelief();
+  addRouteLayers();
+}
+
+// `load` can be held up by missing glyphs or a slow font CDN, so add layers as
+// soon as the style itself is ready. The load handler is a harmless fallback.
+map.on("style.load", setupMapLayers);
+map.on("load", setupMapLayers);
+if (map.isStyleLoaded()) setupMapLayers();
 
 /* ---------- controls ---------- */
 
@@ -269,7 +336,7 @@ function renderResults(data, secs) {
   }
   if (data.search && data.search.dem_missing > 0) {
     notes.insertAdjacentHTML("beforeend",
-      `<div class="note">Some elevation tiles were unavailable; gain may be underestimated.</div>`);
+      `<div class="note">Elevation gaps were filled from nearby terrain; gain is approximate.</div>`);
   }
   if (data.truncated) {
     notes.insertAdjacentHTML("beforeend",

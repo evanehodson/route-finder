@@ -30,17 +30,26 @@ The deployable site lives in [`docs/`](docs/):
 
 ### How it works without a server
 
-1. **Network** — the worker asks the OpenStreetMap API for a small area around
-   the start, falling back to Overpass when the area is too dense for the OSM
-   API's node limit. Only walkable ways are kept.
+1. **Network** — the worker asks the OpenStreetMap API for a small/rural area
+   around the start, then loads a highway-filtered Overpass query for anything
+   denser. Requests go to the fastest free mirror first (`ovp.dresel.systems`
+   continent endpoints, then VK Maps) with staggered hedging and automatic
+   fallback, so a slow or overloaded server is abandoned instead of hanging.
+   Driveways, parking aisles, and drive-throughs are filtered out. Only
+   walkable ways are kept.
 2. **Elevation** — public Mapzen/Terrarium PNG tiles are decoded in the worker
-   and sampled at each graph node. Tiles are cached in memory.
-3. **Search** — the same bounded multi-label Dijkstra as the Python engine:
+   and bilinearly sampled at each graph node. Missing tiles fall back to parent
+   zooms, then to neighboring graph nodes; a two-ring median filter removes
+   isolated DEM spikes. Tiles are cached in memory.
+3. **Region cache** — the built graph (nodes, edges, elevation) is stored in
+   IndexedDB (up to 4 regions, 30 days), so repeat searches and reloads skip
+   both the Overpass download and the elevation sampling.
+4. **Search** — the same bounded multi-label Dijkstra as the Python engine:
    labels carry `(distance, gain)`, gain is `Σ|Δelev|` on the outbound leg, and
    the search traverses the whole turnaround band.
-4. **Ranking** — distance, then asymmetric gain error, then terrain position.
+5. **Ranking** — distance, then asymmetric gain error, then terrain position.
    Unreachable gain is capped to the closest achievable and reported in the UI.
-5. **Results** — distance + gain in the selected unit, elevation profile, map
+6. **Results** — distance + gain in the selected unit, elevation profile, map
    line, and GPX download.
 
 ### Deploy to GitHub Pages
@@ -62,10 +71,11 @@ https://<user>.github.io/<repo>/?lat=45.0556&lon=-85.5890
 
 ### Static-app notes
 
-- **First search can be slow in dense cities.** The OSM API rejects dense boxes
-  for exceeding its node limit, so the worker falls back to a public Overpass
-  instance. A city search can take 30–60 seconds the first time; changing the
-  sliders afterward reuses the cached network and is much faster.
+- **Dense cities load the graph once.** The OSM API rejects dense boxes for
+  exceeding its node limit, so the worker uses a highway-filtered Overpass
+  query against the fastest available mirror. A dense-city first search usually
+  takes ~10–20 seconds; repeat searches reuse the IndexedDB region and only pay
+  the search time (~few seconds).
 - **No API keys.** The app uses public OSM and Terrarium endpoints. Heavy or
   automated use should point at your own Overpass instance or use the Python
   engine with a local extract.

@@ -28,11 +28,38 @@ const WALKABLE = new Set([
   "secondary", "primary", "trunk", "road", "corridor", "elevator",
 ]);
 
-const OVERPASS_ENDPOINTS = [
-  "https://overpass-api.de/api/interpreter",
+// Fast, free Overpass providers. ovp.dresel.systems serves continent extracts
+// (4 parallel queries per IP) and is usually several times faster than the main
+// instance for dense areas. VK Maps is a free global fallback with no request
+// limits. The main FOSSGIS instance is a last resort because it is often slow.
+const OVERPASS_GLOBAL = [
+  "https://maps.vk.com/osm/tools/overpass/api/interpreter",
   "https://overpass.private.coffee/api/interpreter",
-  "https://overpass.kumi.systems/api/interpreter",
+  "https://overpass-api.de/api/interpreter",
 ];
+
+function overpassRegion(lat, lon) {
+  if (lon < -30) {
+    if (lat >= 7 && lat <= 18 && lon >= -93 && lon <= -77) return "ca";
+    if (lat <= 13 && lon >= -82 && lon <= -34) return "sa";
+    if (lat >= 7 && lon <= -50) return "na";
+    if (lat <= 13) return "sa";
+    return "na";
+  }
+  if (lon >= 110 && lat <= 0) return "oc";
+  if (lon >= 25 && lat >= 12) return "as";
+  if (lat <= 37 && lon >= -20 && lon <= 52) return "af";
+  if (lat >= 34 && lon >= -25 && lon <= 60) return "eu";
+  if (lon >= 25) return "as";
+  return "eu";
+}
+
+function overpassEndpoints(lat, lon) {
+  const region = overpassRegion(lat, lon);
+  const list = [];
+  if (region) list.push(`https://ovp.dresel.systems/api-${region}/interpreter`);
+  return list.concat(OVERPASS_GLOBAL);
+}
 
 let regionCache = null;
 const tileCache = new Map();
@@ -57,6 +84,7 @@ self.onmessage = async (event) => {
 };
 
 async function handleFind(req, progress) {
+  const findStart = Date.now();
   const lat = Number(req.lat);
   const lon = Number(req.lon);
   const distanceMi = Number(req.distanceMi);
@@ -71,11 +99,9 @@ async function handleFind(req, progress) {
 
   const targetDistanceM = distanceMi * MI_TO_M;
   const targetOut = targetDistanceM / 2;
-  const wantedRadius = Math.min(
-    MAX_RADIUS_M,
-    Math.max(1200, targetOut * 1.2 + 600)
-  );
-  const areaCapped = targetOut * 1.15 > wantedRadius;
+  const wantedRadiusWanted = Math.max(1200, targetOut * 1.1 + 300);
+  const wantedRadius = Math.min(MAX_RADIUS_M, wantedRadiusWanted);
+  const areaCapped = wantedRadiusWanted > wantedRadius;
 
   let region = null;
   if (regionCache) {
@@ -105,6 +131,7 @@ async function handleFind(req, progress) {
   const targetGainTotalM = targetGainTotalFt / FT_PER_M;
 
   progress("Searching out-and-back routes…");
+  const searchStart = Date.now();
   const maxExpansions = Math.min(
     6_000_000,
     Math.max(2_000_000, Math.round(distanceMi * 600_000))
@@ -194,6 +221,11 @@ async function handleFind(req, progress) {
       source: region.source,
       n_nodes: g.n,
       n_edges: g.edgeCount,
+      timing: {
+        ...(region.timing || {}),
+        searchMs: Date.now() - searchStart,
+        findMs: Date.now() - findStart,
+      },
     },
     routes: outRoutes,
   };
@@ -202,20 +234,233 @@ async function handleFind(req, progress) {
 /* ---------- data loading ---------- */
 
 async function buildRegion(lat, lon, radius, progress) {
+  const timing = {};
+  let t = Date.now();
+  const saved = await loadRegionFromIdb(lat, lon, radius);
+  timing.cacheMs = Date.now() - t;
+  if (saved) {
+    progress("Using saved network…");
+    saved.timing = { cached: true, cacheMs: timing.cacheMs };
+    return saved;
+  }
+
+  t = Date.now();
   const raw = await loadOsm(lat, lon, radius, progress);
+  timing.loadMs = Date.now() - t;
+
   progress(`Building network from ${raw.source}…`);
+  t = Date.now();
   const g = buildGraph(raw);
+  timing.buildMs = Date.now() - t;
   if (g.n < 2 || g.edgeCount < 2) {
     throw new Error("No walkable paths found around that start.");
   }
 
   progress(`Sampling elevation for ${g.n.toLocaleString()} points…`);
+  t = Date.now();
   const dem = await sampleElevations(g, progress);
+  timing.demMs = Date.now() - t;
   g.elev = dem.elev;
   g.demMissing = dem.missing;
   computeDelev(g);
 
-  return { lat, lon, radius, graph: g, source: raw.source };
+  const region = { lat, lon, radius, graph: g, source: raw.source, timing };
+  saveRegionToIdb(region).catch(() => { /* storage is optional */ });
+  return region;
+}
+
+/* ---------- region cache (IndexedDB) ---------- */
+
+const IDB_NAME = "routefinder";
+const IDB_VERSION = 1;
+const IDB_SCHEMA = 1;
+const IDB_MAX_REGIONS = 4;
+const IDB_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+let idbPromise = null;
+
+function openIdb() {
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve) => {
+    if (typeof indexedDB === "undefined") {
+      resolve(null);
+      return;
+    }
+    let req;
+    try {
+      req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    } catch (_) {
+      resolve(null);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("meta")) {
+        db.createObjectStore("meta", { keyPath: "key" });
+      }
+      if (!db.objectStoreNames.contains("regions")) {
+        db.createObjectStore("regions", { keyPath: "key" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+    req.onblocked = () => resolve(null);
+  });
+  return idbPromise;
+}
+
+async function idbGet(store, key) {
+  const db = await openIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const req = db.transaction(store, "readonly").objectStore(store).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+async function idbGetAll(store) {
+  const db = await openIdb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const req = db.transaction(store, "readonly").objectStore(store).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    } catch (_) {
+      resolve([]);
+    }
+  });
+}
+
+async function idbPut(store, value) {
+  const db = await openIdb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(store, "readwrite");
+      tx.objectStore(store).put(value);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+async function idbDelete(store, key) {
+  const db = await openIdb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(store, "readwrite");
+      tx.objectStore(store).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch (_) {
+      resolve();
+    }
+  });
+}
+
+async function loadRegionFromIdb(lat, lon, radius) {
+  const metas = await idbGetAll("meta");
+  if (!metas.length) return null;
+  const now = Date.now();
+  let best = null;
+  for (const m of metas) {
+    if (m.schema !== IDB_SCHEMA || !(now - (m.savedAt || 0) < IDB_MAX_AGE_MS)) continue;
+    const d = haversine(m.lat, m.lon, lat, lon);
+    if (d + radius <= m.radius * 1.02 + 100) {
+      if (!best || d < best.d) best = { meta: m, d };
+    }
+  }
+  if (!best) return null;
+
+  const rec = await idbGet("regions", best.meta.key);
+  if (!rec || rec.schema !== IDB_SCHEMA) return null;
+  try {
+    const g = {
+      n: rec.n,
+      lat: rec.nodeLat,
+      lon: rec.nodeLon,
+      elev: rec.elev,
+      indptr: rec.indptr,
+      to: rec.to,
+      length: rec.length,
+      delev: null,
+      compSize: rec.compSize,
+      edgeCount: rec.edgeCount,
+      demMissing: rec.demMissing || 0,
+    };
+    if (!g.delev) {
+      g.delev = new Float64Array(g.to.length);
+      computeDelev(g);
+    }
+    return {
+      lat: rec.lat0,
+      lon: rec.lon0,
+      radius: rec.radius,
+      graph: g,
+      source: `${rec.source || "saved network"} (cached)`,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function saveRegionToIdb(region) {
+  const g = region.graph;
+  const key =
+    `${region.lat.toFixed(3)},${region.lon.toFixed(3)},` +
+    `${Math.round(region.radius / 250) * 250}`;
+  const savedAt = Date.now();
+  const rec = {
+    key,
+    schema: IDB_SCHEMA,
+    lat0: region.lat,
+    lon0: region.lon,
+    radius: region.radius,
+    source: region.source,
+    savedAt,
+    n: g.n,
+    nodeLat: g.lat,
+    nodeLon: g.lon,
+    indptr: g.indptr,
+    to: g.to,
+    length: g.length,
+    elev: g.elev,
+    compSize: g.compSize,
+    edgeCount: g.edgeCount,
+    demMissing: g.demMissing || 0,
+  };
+  const ok = await idbPut("regions", rec);
+  if (!ok) return;
+  await idbPut("meta", {
+    key,
+    schema: IDB_SCHEMA,
+    lat: region.lat,
+    lon: region.lon,
+    radius: region.radius,
+    savedAt,
+  });
+  await pruneIdb();
+}
+
+async function pruneIdb() {
+  const metas = await idbGetAll("meta");
+  if (metas.length <= IDB_MAX_REGIONS) return;
+  metas.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  for (const m of metas.slice(IDB_MAX_REGIONS)) {
+    await idbDelete("regions", m.key);
+    await idbDelete("meta", m.key);
+  }
 }
 
 async function loadOsm(lat, lon, radius, progress) {
@@ -223,16 +468,17 @@ async function loadOsm(lat, lon, radius, progress) {
   const area = (box.east - box.west) * (box.north - box.south);
   let lastErr = null;
 
-  // The OSM API is fast for small/rural boxes. It returns all map data, so for
-  // dense cities it usually rejects the request quickly for having too many
-  // nodes; then we fall back to Overpass, which can filter to highways.
-  if (area <= 0.24) {
+  // The OSM API is fastest for small/rural boxes. It returns all map data and
+  // is capped at 50k nodes, so only try it when the box is small enough that
+  // success is plausible. Dense-city boxes skip this and go straight to the
+  // highway-filtered Overpass query.
+  if (area <= 0.01) {
     const url =
       "https://api.openstreetmap.org/api/0.6/map.json?bbox=" +
       `${box.west},${box.south},${box.east},${box.north}`;
     try {
       progress("Trying OpenStreetMap API…");
-      const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, 25000);
+      const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } }, 12000);
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         throw new Error(text || `OSM API ${res.status}`);
@@ -247,23 +493,96 @@ async function loadOsm(lat, lon, radius, progress) {
   }
 
   const query = overpassQuery(lat, lon, radius);
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    try {
-      progress(`Loading trails from ${hostOf(endpoint)}…`);
-      const json = await overpassRequest(endpoint, query, 90000);
-      if (json.elements && json.elements.length) {
-        return { ...parseElements(json.elements), source: hostOf(endpoint) };
-      }
-      throw new Error("No map data returned.");
-    } catch (err) {
-      lastErr = err;
-    }
+  try {
+    const result = await overpassFallback(overpassEndpoints(lat, lon), query, progress);
+    return { ...parseElements(result.elements), source: result.source };
+  } catch (err) {
+    lastErr = err;
   }
 
   throw new Error(
     "Couldn't load map data for this area. Check your connection and try again." +
       (lastErr ? ` (${lastErr.message})` : "")
   );
+}
+
+// Start the fastest endpoint, then hedge with the next ones if it is slow or
+// fails. The first usable response wins and the rest are aborted. This keeps
+// the app responsive when a public Overpass instance is overloaded.
+async function overpassFallback(endpoints, query, progress) {
+  const controllers = [];
+  const timers = [];
+  let launched = 0;
+  let active = 0;
+  let settled = false;
+  let lastErr = null;
+
+  const cleanup = () => {
+    for (const t of timers) clearTimeout(t);
+    for (const c of controllers) {
+      try { c.abort(); } catch (_) { /* already closed */ }
+    }
+  };
+
+  return new Promise((resolve, reject) => {
+    const failAll = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(lastErr || new Error("No Overpass endpoint returned map data."));
+    };
+
+    const launch = () => {
+      if (settled) return;
+      if (launched >= endpoints.length) {
+        if (active === 0) failAll();
+        return;
+      }
+      if (active >= 2) return;
+
+      const endpoint = endpoints[launched++];
+      const host = hostOf(endpoint);
+      progress(`Loading trails from ${host}…`);
+      const ctrl = new AbortController();
+      controllers.push(ctrl);
+      active++;
+
+      overpassRequest(endpoint, query, 90000, ctrl.signal)
+        .then((json) => {
+          active--;
+          if (settled) return;
+          if (!json || !json.elements || !json.elements.length) {
+            lastErr = new Error(`${host} returned no map data.`);
+            launch();
+            return;
+          }
+          settled = true;
+          cleanup();
+          resolve({ elements: json.elements, source: host });
+        })
+        .catch((err) => {
+          active--;
+          if (settled) return;
+          lastErr = err;
+          launch();
+        });
+
+      // If this attempt is slow, start the next one in the background.
+      const hedge = setTimeout(() => {
+        if (!settled) launch();
+      }, launched === 1 ? 10000 : 14000);
+      timers.push(hedge);
+    };
+
+    launch();
+    const deadline = setTimeout(() => {
+      if (!settled) {
+        lastErr = lastErr || new Error("Timed out while loading map data.");
+        failAll();
+      }
+    }, 150000);
+    timers.push(deadline);
+  });
 }
 
 function bboxFor(lat, lon, radius) {
@@ -284,12 +603,13 @@ function overpassQuery(lat, lon, radius) {
     "residential|service|unclassified|tertiary|secondary|primary|trunk|road|corridor";
   return (
     `[out:json][timeout:90];` +
-    `way(around:${Math.round(radius)},${lat},${lon})["highway"~"^(${highways})$"];` +
+    `way(around:${Math.round(radius)},${lat},${lon})["highway"~"^(${highways})$"]` +
+    `["service"!~"^(driveway|parking_aisle|drive-through)$"];` +
     `out body;>;out skel qt;`
   );
 }
 
-async function overpassRequest(url, query, timeoutMs) {
+async function overpassRequest(url, query, timeoutMs, signal) {
   const body = new URLSearchParams({ data: query });
   const res = await fetchWithTimeout(
     url,
@@ -301,16 +621,20 @@ async function overpassRequest(url, query, timeoutMs) {
       },
       body,
     },
-    timeoutMs
+    timeoutMs,
+    signal
   );
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`Overpass ${res.status}`);
+    throw new Error(`Overpass ${res.status}${res.status === 429 ? " (busy)" : ""}`);
   }
   try {
     return JSON.parse(text);
   } catch (_) {
-    throw new Error("Overpass returned an unreadable response.");
+    const snippet = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 90);
+    throw new Error(
+      "Overpass returned an unreadable response" + (snippet ? ` (${snippet})` : ".")
+    );
   }
 }
 
@@ -320,12 +644,12 @@ function parseElements(elements) {
   for (const e of elements) {
     if (e.type === "node") {
       if (Number.isFinite(e.lat) && Number.isFinite(e.lon)) {
-        nodes.set(String(e.id), [e.lat, e.lon]);
+        nodes.set(Number(e.id), [e.lat, e.lon]);
       }
     } else if (e.type === "way") {
       ways.push({
-        id: String(e.id),
-        nodes: (e.nodes || []).map(String),
+        id: Number(e.id),
+        nodes: (e.nodes || []).map(Number),
         tags: e.tags || {},
       });
     }
@@ -333,13 +657,19 @@ function parseElements(elements) {
   return { nodes, ways };
 }
 
-async function fetchWithTimeout(url, options, timeoutMs) {
+async function fetchWithTimeout(url, options, timeoutMs, externalSignal) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const forwardAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener("abort", forwardAbort, { once: true });
+  }
   try {
     return await fetch(url, { ...options, signal: ctrl.signal });
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", forwardAbort);
   }
 }
 
@@ -537,8 +867,153 @@ async function sampleElevations(g, progress) {
   }
 
   let z = 13;
-  while (z > 9 && tileCount(z, minLat, maxLat, minLon, maxLon) > 400) z--;
+  while (z > 10 && tileCount(z, minLat, maxLat, minLon, maxLon) > 400) z--;
 
+  const keys = tileKeys(z, minLat, maxLat, minLon, maxLon);
+  progress(`Sampling elevation… 0/${keys.length} tiles`);
+  await loadTileBatch(z, keys, progress);
+
+  const elev = new Float32Array(g.n);
+  const missing = new Uint8Array(g.n);
+  let missingCount = 0;
+  for (let i = 0; i < g.n; i++) {
+    const v = sampleTile(z, g.lon[i], g.lat[i]);
+    if (v === null) {
+      missing[i] = 1;
+      missingCount++;
+      elev[i] = NaN;
+    } else {
+      elev[i] = v;
+    }
+  }
+
+  // Missing z13 tiles fall back to parent zooms. The terrain is coarser but
+  // real, which prevents a failed tile from being treated as sea level and
+  // creating 1,000 ft cliffs along its edge.
+  for (let fz = z - 1; fz >= 9 && missingCount > 0; fz--) {
+    const need = new Map();
+    for (let i = 0; i < g.n; i++) {
+      if (!missing[i]) continue;
+      const key =
+        `${Math.floor(tileX(g.lon[i], fz))}/${Math.floor(tileY(g.lat[i], fz))}`;
+      need.set(key, true);
+    }
+    if (!need.size) break;
+    const fkeys = [];
+    for (const key of need.keys()) {
+      const [x, y] = key.split("/").map(Number);
+      fkeys.push([x, y]);
+    }
+    progress(`Filling elevation gaps… (${missingCount.toLocaleString()} points)`);
+    await loadTileBatch(fz, fkeys, null);
+    let filled = 0;
+    for (let i = 0; i < g.n; i++) {
+      if (!missing[i]) continue;
+      const v = sampleTile(fz, g.lon[i], g.lat[i]);
+      if (v !== null) {
+        elev[i] = v;
+        missing[i] = 0;
+        filled++;
+      }
+    }
+    missingCount -= filled;
+  }
+
+  const gaps = missingCount;
+  if (gaps > 0) progress(`Smoothing ${gaps.toLocaleString()} elevation gaps…`);
+  fillAndSmoothElevations(g, elev, missing);
+  return { elev, missing: gaps };
+}
+
+// Fill any remaining gaps from graph neighbors, then remove isolated DEM
+// spikes with a two-ring median filter. 75 m is much larger than normal
+// sampling noise but much smaller than the 300 m jumps a missing tile causes.
+function fillAndSmoothElevations(g, elev, missing) {
+  const n = g.n;
+  let knownCount = 0;
+  for (let i = 0; i < n; i++) {
+    if (missing[i] || !Number.isFinite(elev[i])) {
+      missing[i] = 1;
+      elev[i] = NaN;
+    } else {
+      missing[i] = 0;
+      knownCount++;
+    }
+  }
+
+  if (!knownCount) {
+    for (let i = 0; i < n; i++) elev[i] = 0;
+    return;
+  }
+
+  let pending = n - knownCount;
+  for (let pass = 0; pass < 16 && pending > 0; pass++) {
+    const updates = [];
+    for (let u = 0; u < n; u++) {
+      if (!missing[u]) continue;
+      let sum = 0;
+      let count = 0;
+      const end = g.indptr[u + 1];
+      for (let p = g.indptr[u]; p < end; p++) {
+        const v = g.to[p];
+        if (!missing[v]) {
+          sum += elev[v];
+          count++;
+        }
+      }
+      if (count) updates.push(u, sum / count);
+    }
+    if (!updates.length) break;
+    for (let i = 0; i < updates.length; i += 2) {
+      const u = updates[i];
+      elev[u] = updates[i + 1];
+      missing[u] = 0;
+    }
+    pending -= updates.length / 2;
+  }
+
+  if (pending > 0) {
+    const vals = [];
+    for (let i = 0; i < n; i++) if (!missing[i]) vals.push(elev[i]);
+    vals.sort((a, b) => a - b);
+    const med = vals.length ? vals[vals.length >> 1] : 0;
+    for (let i = 0; i < n; i++) {
+      if (missing[i]) {
+        elev[i] = med;
+        missing[i] = 0;
+      }
+    }
+  }
+
+  const OUTLIER_M = 75;
+  for (let pass = 0; pass < 2; pass++) {
+    const src = elev.slice();
+    for (let u = 0; u < n; u++) {
+      const vals = [src[u]];
+      const ring1 = [];
+      const end = g.indptr[u + 1];
+      for (let p = g.indptr[u]; p < end; p++) {
+        const v = g.to[p];
+        ring1.push(v);
+        vals.push(src[v]);
+      }
+      if (vals.length < 3) continue;
+      for (let r = 0; r < ring1.length; r++) {
+        const v = ring1[r];
+        const end2 = g.indptr[v + 1];
+        for (let p = g.indptr[v]; p < end2; p++) {
+          const w = g.to[p];
+          if (w !== u) vals.push(src[w]);
+        }
+      }
+      vals.sort((a, b) => a - b);
+      const med = vals[vals.length >> 1];
+      if (Math.abs(src[u] - med) > OUTLIER_M) elev[u] = med;
+    }
+  }
+}
+
+function tileKeys(z, minLat, maxLat, minLon, maxLon) {
   const x0 = Math.floor(tileX(minLon, z));
   const x1 = Math.floor(tileX(maxLon, z));
   const y0 = Math.floor(tileY(maxLat, z));
@@ -547,25 +1022,18 @@ async function sampleElevations(g, progress) {
   for (let x = x0; x <= x1; x++) {
     for (let y = y0; y <= y1; y++) keys.push([x, y]);
   }
+  return keys;
+}
 
+async function loadTileBatch(z, keys, progress) {
   let done = 0;
-  progress(`Sampling elevation… 0/${keys.length} tiles`);
-  await mapLimit(keys, 6, async ([x, y]) => {
+  await mapLimit(keys, 8, async ([x, y]) => {
     await loadTile(z, x, y);
     done++;
-    if (done === keys.length || done % 10 === 0) {
+    if (progress && (done === keys.length || done % 10 === 0)) {
       progress(`Sampling elevation… ${done}/${keys.length} tiles`);
     }
   });
-
-  const elev = new Float32Array(g.n);
-  let missing = 0;
-  for (let i = 0; i < g.n; i++) {
-    const v = sampleTile(z, g.lon[i], g.lat[i]);
-    if (v === null) missing++;
-    elev[i] = v === null ? 0 : v;
-  }
-  return { elev, missing };
 }
 
 function tileCount(z, minLat, maxLat, minLon, maxLon) {
@@ -592,38 +1060,44 @@ async function loadTile(z, x, y) {
   if (tilePromises.has(key)) return tilePromises.get(key);
 
   const promise = (async () => {
-    try {
-      const url = TILE_URL.replace("{z}", z).replace("{x}", x).replace("{y}", y);
-      const res = await fetchWithTimeout(url, {}, 30000);
-      if (!res.ok) throw new Error(`DEM ${res.status}`);
-      const blob = await res.blob();
-      const bitmap = await createImageBitmap(blob);
-      const canvas = new OffscreenCanvas(TILE_SIZE, TILE_SIZE);
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      ctx.drawImage(bitmap, 0, 0);
-      if (bitmap.close) bitmap.close();
-      const pixels = ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
-      const elev = new Int16Array(TILE_SIZE * TILE_SIZE);
-      for (let i = 0, p = 0; i < elev.length; i++, p += 4) {
-        elev[i] = Math.round(
-          pixels[p] * 256 + pixels[p + 1] + pixels[p + 2] / 256 - 32768
-        );
-      }
-      tileCache.set(key, elev);
-      return elev;
-    } catch (_) {
-      tileCache.set(key, null);
-      return null;
-    } finally {
-      tilePromises.delete(key);
-      if (tileCache.size > 512) {
-        const oldest = tileCache.keys().next().value;
-        tileCache.delete(oldest);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const url = TILE_URL.replace("{z}", z).replace("{x}", x).replace("{y}", y);
+        const res = await fetchWithTimeout(url, {}, 30000);
+        if (!res.ok) {
+          const err = new Error(`DEM ${res.status}`);
+          err.noRetry = res.status === 404 || res.status === 403;
+          throw err;
+        }
+        const blob = await res.blob();
+        const bitmap = await createImageBitmap(blob);
+        const canvas = new OffscreenCanvas(TILE_SIZE, TILE_SIZE);
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(bitmap, 0, 0);
+        if (bitmap.close) bitmap.close();
+        const pixels = ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE).data;
+        const elev = new Float32Array(TILE_SIZE * TILE_SIZE);
+        for (let i = 0, p = 0; i < elev.length; i++, p += 4) {
+          elev[i] = pixels[p] * 256 + pixels[p + 1] + pixels[p + 2] / 256 - 32768;
+        }
+        tileCache.set(key, elev);
+        return elev;
+      } catch (err) {
+        if (attempt === 0 && !err.noRetry) await new Promise((r) => setTimeout(r, 250));
       }
     }
+    tileCache.set(key, null);
+    return null;
   })();
 
   tilePromises.set(key, promise);
+  promise.then(() => {
+    tilePromises.delete(key);
+    if (tileCache.size > 256) {
+      const oldest = tileCache.keys().next().value;
+      tileCache.delete(oldest);
+    }
+  });
   return promise;
 }
 
@@ -637,9 +1111,20 @@ function sampleTile(z, lon, lat) {
   const y = Math.floor(yt);
   const tile = tileCache.get(`${z}/${x}/${y}`);
   if (!tile) return null;
-  const px = Math.max(0, Math.min(TILE_SIZE - 1, Math.floor((xt - x) * TILE_SIZE)));
-  const py = Math.max(0, Math.min(TILE_SIZE - 1, Math.floor((yt - y) * TILE_SIZE)));
-  return tile[py * TILE_SIZE + px];
+
+  const px = Math.max(0, Math.min(TILE_SIZE - 1, (xt - x) * TILE_SIZE));
+  const py = Math.max(0, Math.min(TILE_SIZE - 1, (yt - y) * TILE_SIZE));
+  const ix = Math.floor(px);
+  const iy = Math.floor(py);
+  const tx = px - ix;
+  const ty = py - iy;
+  const x1 = Math.min(TILE_SIZE - 1, ix + 1);
+  const y1 = Math.min(TILE_SIZE - 1, iy + 1);
+  const a = tile[iy * TILE_SIZE + ix];
+  const b = tile[iy * TILE_SIZE + x1];
+  const c = tile[y1 * TILE_SIZE + ix];
+  const d = tile[y1 * TILE_SIZE + x1];
+  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
 }
 
 async function mapLimit(items, limit, fn) {
