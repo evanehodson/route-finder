@@ -2,12 +2,16 @@
 
 Find **closed running routes** shaped to what you actually want:
 
+- a **race course** — the whole thing, or just the hilly section that matters —
+  condensed to your chosen run distance so you can practice it at home
 - a **distance** (round trip, miles)
 - a **vertical gain** (per mile or total)
 - a **terrain character**: rolling / in-between / big climb
 
-Routes are ranked in the same order as the filters: **distance first, then
-vertical gain, then terrain**. The network is always mixed-surface.
+Terrain searches are ranked in the same order as the filters: **distance first,
+then vertical gain, then terrain**. Course searches rank by distance, then how
+closely the elevation profile matches the course, then gain. The network is
+always mixed-surface.
 
 There are two ways to run it:
 
@@ -27,6 +31,9 @@ The deployable site lives in [`docs/`](docs/):
 - `docs/index.html` — map + single-panel UI
 - `docs/app.js` — map, sliders, results, GPX
 - `docs/worker.js` — OSM graph build, elevation sampling, search, ranking
+- `docs/course.js` — shared race-course profile math
+- `docs/courses.js` — bundled course profiles (generated)
+- `docs/safety.js` — road-traffic classifier used by the worker
 
 ### How it works without a server
 
@@ -50,11 +57,86 @@ The deployable site lives in [`docs/`](docs/):
    or lollipop) or a label with itself (a classic out-and-back), plus fundamental
    cycles from a shortest-path tree so genuine loops are found even when two
    branches look nearly identical. Any closed topology that hits the distance
-   and gain band is fair game.
-5. **Ranking** — distance, then asymmetric gain error, then terrain position.
-   Unreachable gain is capped to the closest achievable and reported in the UI.
+   and gain band is fair game. With **Avoid busy roads** on, edge costs are
+   multiplied by a traffic-stress score, so the search prefers paths, sidewalks,
+   and quiet streets while still allowing short busy-road connectors.
+5. **Ranking** — in terrain mode: distance, then asymmetric gain error, then
+   terrain position. In course mode: distance, then elevation-shape match, then
+   gain. Busy-road exposure is penalized in both modes, and routes with more
+   than ~12% busy-road distance (or a continuous busy stretch over ~200 m) are
+   filtered out when quieter alternatives exist. Unreachable gain is capped to
+   the closest achievable and reported in the UI.
 6. **Results** — distance + gain in the selected unit, elevation profile, map
-   line, and GPX download. Every route starts and ends at the same point.
+   line, and GPX download. The download includes elevation, so a saved loop can
+   be re-imported as a course. Every route starts and ends at the same point.
+
+### Race-course mode
+
+Choose **Race course** in the **Terrain** control to find a local loop that feels
+like a race. Pick a built-in course (Eugene Half Marathon, Boston Marathon, or NYC
+Marathon) or load your own GPX. Then choose:
+
+- **Full** — match the whole course, condensed to your run distance.
+- **Section** — drag the handles on the course chart to isolate the stretch you
+  care about (for example, Boston's Newton hills).
+
+The course is always used **as raced, in one direction**. It is never mirrored.
+The selected section is resampled to your run distance, and the target gain is
+the section's gain scaled by `run distance / section distance`. Any closed
+topology is allowed — loop, lollipop, or out-and-back — and the whole route
+profile is compared against the one-way reference. Shape matching normalizes
+each profile by its gain and accepts the better of the candidate's forward or
+reverse orientation, so a loop that runs the hills in the opposite direction is
+not penalized.
+
+One caveat: a closed route must return to its start, so it cannot reproduce a
+large net elevation change. Point-to-point downhill courses such as Boston score
+lower in **Full** mode; selecting a section usually gives a much closer match.
+The in-app note calls this out when it applies.
+
+### Avoid busy roads
+
+**Avoid busy roads** is on by default. It is about traffic exposure, not surface:
+a gravel road can be quiet and safe, while a paved arterial can be dangerous.
+Each OSM way gets a 0–5 stress score from its `highway` class plus any
+`sidewalk`, `maxspeed`, and `lanes` tags:
+
+| Stress | Ways |
+| --- | --- |
+| 0 | paths, footways, tracks, bridleways, cycleways, pedestrian streets |
+| 1 | residential, service roads, living streets |
+| 2 | tertiary, unclassified, unknown small roads |
+| 3 | secondary roads |
+| 4 | primary roads |
+| 5 | trunk roads |
+
+- A sidewalk lowers an arterial's stress; an explicit `sidewalk=no` raises it.
+  A missing sidewalk tag is treated as **unknown**, not unsafe, because OSM
+  sidewalk coverage is incomplete.
+- `sidewalk=separate` does **not** lower the road's score: the road itself is
+  still exposed unless you are on the separately mapped path.
+- Speeds at or above 45/55 mph raise stress; 25 mph or slower lowers it. More
+  than four lanes raise it further. Bare `maxspeed` numbers are read as km/h, per
+  OSM convention; `mph` and `km/h` units are honoured.
+
+The stress score is used two ways:
+
+1. **Search cost** — busy edges get a soft cost multiplier (up to 5×), so the
+   search prefers quiet streets but can still use a short busy-road connector
+   when the network leaves no alternative. Actual distance and gain are
+   unchanged, so the distance/gain bands still mean what they say.
+2. **Ranking filter** — routes over ~12% busy-road distance, or with a continuous
+   busy stretch over ~200 m, are removed when quieter options exist. If the gain
+   band has no quiet routes at all (for example, a flat course target on rolling
+   backroads), the filter looks across every distance-valid candidate for quiet
+   routes first and shows them with a "looser gain match" note. If too few quiet
+   routes fit, the allowance widens to ~30% and ~500 m; if even that fails, the
+   quietest available routes are shown with a note that busy stretches remain.
+
+Busy-road exposure only appears as a small **`N% busy`** badge on route rows
+when it is at least 3%, with the longest continuous busy stretch in its tooltip.
+Turning the toggle off removes the search bias, the filter, and the ranking
+penalty, restoring the raw distance/gain/terrain ranking.
 
 ### Deploy to GitHub Pages
 
@@ -190,15 +272,36 @@ label diversity), `--max-expansions`.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -q
+node --test tests/test_course.mjs
+node --test tests/test_safety.mjs
 ```
 
 Synthetic-graph unit tests for the search band, climb segmentation, out-and-back
-gain identity, normalization, and ranking behavior. They need no OSM data.
+gain identity, normalization, and ranking behavior. They need no OSM data. The
+Node tests cover the one-way course reference, section slicing, resampling, and
+shape comparison, plus the road-stress classifier (`test_safety.mjs`).
+
+Rebuild the bundled course profiles with:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\build_courses.py
+```
 
 ## Status / limits
 
 - **Static app supports any closed topology** — loops, lollipops, and
-  out-and-backs. The Python engine is still out-and-back only.
+  out-and-backs. The Python engine is still out-and-back only. Course mode also
+  allows any closed topology; the race course is an elevation target, not a
+  route restriction.
+- **Course references are one-way.** A section is matched as it is raced, never
+  as an out-and-back. Closed routes cannot reproduce a large net climb or drop,
+  so full point-to-point courses like Boston match best when you select a
+  section.
+- **Busy-road avoidance is static-app only and tag-based.** The Python engine has
+  neither race-course mode nor the road-safety classifier. The static worker
+  derives stress from OSM tags, so a badly tagged road can be misjudged; OSM
+  reflects the mapped traffic situation, not live conditions, and should not be
+  treated as a guarantee of safety.
 - **Python server: one region per process.** Switch by editing `.env` (or
   `ROUTE_PBF` / `ROUTE_BBOX` / `ROUTE_ORIGIN`) and restarting.
 - **Static app: one network fetch per area.** The worker caches the last graph;

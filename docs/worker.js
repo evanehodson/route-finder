@@ -6,6 +6,9 @@
  * API key, or prebuilt region file is required.
  */
 
+importScripts("course.js?v=3", "safety.js?v=3");
+
+const SAFETY = self.RouteSafety;
 const MI_TO_M = 1609.344;
 const FT_PER_M = 3.280839895;
 const MAX_RADIUS_M = 22000;
@@ -21,11 +24,25 @@ function routeColor(i) {
 
 const MIN_CLIMB_M = 30.0 / FT_PER_M;
 const MIN_DESCENT_M = 20.0 / FT_PER_M;
+// Ignore climbs smaller than this share of the biggest climb when describing
+// the overall terrain shape. A mountain with a few short rises is still a big
+// climb, not a rolling route.
+const MIN_MAJOR_CLIMB_SHARE = 0.25;
+
+// Busy-road avoidance. The search already penalises these edges, and these
+// thresholds decide which candidates are shown when "avoid busy roads" is on.
+const MAX_BUSY_SHARE = 0.12;
+const MAX_BUSY_RUN_M = 200;
+const RELAXED_BUSY_SHARE = 0.30;
+const RELAXED_BUSY_RUN_M = 500;
+const MIN_QUIET_ROUTES = 1;
+const SAFETY_WEIGHT = 0.45;
 
 const WALKABLE = new Set([
   "footway", "path", "track", "bridleway", "cycleway", "steps", "pedestrian",
   "living_street", "residential", "service", "unclassified", "tertiary",
   "secondary", "primary", "trunk", "road", "corridor", "elevator",
+  "tertiary_link", "secondary_link", "primary_link", "trunk_link",
 ]);
 
 // Fast, free Overpass providers. ovp.dresel.systems serves continent extracts
@@ -91,6 +108,7 @@ async function handleFind(req, progress) {
   const gain = Number(req.gain);
   const gainMode = req.gainMode === "total" ? "total" : "per_mile";
   const terrain = ["rolling", "mixed", "climb"].includes(req.terrain) ? req.terrain : "mixed";
+  const avoidBusy = !!req.avoid_busy_roads;
   const maxRoutes = Math.max(1, Math.min(300, Number(req.maxRoutes) || 200));
 
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(distanceMi)) {
@@ -127,8 +145,44 @@ async function handleFind(req, progress) {
     );
   }
 
-  const targetGainTotalFt = gainMode === "per_mile" ? gain * distanceMi : gain;
-  const targetGainTotalM = targetGainTotalFt / FT_PER_M;
+  let courseTemplate = null;
+  let courseInfo = null;
+  if (req.course && Array.isArray(req.course.points) && req.course.points.length >= 2) {
+    const section = Array.isArray(req.course.section) ? req.course.section : [0, 1];
+    const startFrac = Number(section[0]);
+    const endFrac = Number(section[1]);
+    const courseMode = req.course.mode === "section" ? "section" : "full";
+    const isLoop = !!req.course.loop;
+    courseTemplate = RouteCourse.buildTemplate(
+      req.course.points,
+      Number.isFinite(startFrac) ? startFrac : 0,
+      Number.isFinite(endFrac) ? endFrac : 1
+    );
+    if (!courseTemplate) {
+      throw new Error("That course doesn't have a usable elevation profile.");
+    }
+    const summary = RouteCourse.profileSummary(req.course.points);
+    courseInfo = {
+      name: String(req.course.name || "Race course").slice(0, 80),
+      mode: courseMode,
+      loop: isLoop,
+      original_distance_mi: summary ? summary.distanceM / MI_TO_M : 0,
+      original_gain_ft: summary ? summary.gainM * FT_PER_M : 0,
+      start_frac: courseTemplate.startFrac,
+      end_frac: courseTemplate.endFrac,
+      section_mi: courseTemplate.sectionDistanceM / MI_TO_M,
+      section_gain_ft: courseTemplate.sectionGainM * FT_PER_M,
+      one_way_reference: true,
+    };
+  }
+
+  let targetGainTotalM;
+  if (courseTemplate) {
+    targetGainTotalM = RouteCourse.targetGainM(courseTemplate, targetDistanceM);
+  } else {
+    const targetGainTotalFt = gainMode === "per_mile" ? gain * distanceMi : gain;
+    targetGainTotalM = targetGainTotalFt / FT_PER_M;
+  }
 
   progress("Searching routes…");
   const searchStart = Date.now();
@@ -138,9 +192,11 @@ async function handleFind(req, progress) {
   );
   const search = boundedSearch(g, snap.node, targetOut, {
     tol: 0.08,
-    maxLabelsPerNode: 5,
+    avoidBusy,
+    maxLabelsPerNode: courseTemplate ? (avoidBusy ? 7 : 6) : (avoidBusy ? 6 : 5),
     dedupD: 25,
-    dedupG: 6,
+    dedupG: courseTemplate ? 5 : 6,
+    dedupCost: 15,
     maxExpansions,
   });
   const searchDone = Date.now();
@@ -149,6 +205,8 @@ async function handleFind(req, progress) {
   const routes = buildRouteRecords(g, search, snap.node, {
     targetDistanceM,
     tol: 0.08,
+    courseTemplate,
+    avoidBusy,
   });
   const scoreDone = Date.now();
   if (!routes.length) {
@@ -165,6 +223,8 @@ async function handleFind(req, progress) {
     targetDistanceM,
     targetGainTotalM,
     terrain,
+    courseTemplate,
+    avoidBusy,
     gainTolerance: 0.18,
     overGainTolerance: 0.35,
     overGainPenalty: 0.3,
@@ -191,9 +251,34 @@ async function handleFind(req, progress) {
       turnaround: [round(g.lon[farNode], 6), round(g.lat[farNode], 6)],
       geometry: extra.geometry,
       profile: extra.profile,
+      match: r.match,
+      shape_err: r.shapeErr,
+      busy_pct: Math.round((r.busyShare || 0) * 100),
+      max_busy_ft: Math.round((r.maxBusyRunM || 0) * FT_PER_M),
     });
   }
   const shapeDone = Date.now();
+
+  let courseOut = null;
+  if (courseInfo && courseTemplate) {
+    const shape = courseTemplate.shape;
+    const n = shape.length;
+    const nOut = Math.min(96, n);
+    const dist_mi = new Array(nOut);
+    const elev_ft = new Array(nOut);
+    for (let i = 0; i < nOut; i++) {
+      const idx = Math.round((i * (n - 1)) / (nOut - 1));
+      dist_mi[i] = round((distanceMi * idx) / (n - 1), 3);
+      elev_ft[i] = round(shape[idx] * targetGainTotalM * FT_PER_M, 1);
+    }
+    courseOut = {
+      ...courseInfo,
+      target_distance_mi: distanceMi,
+      target_gain_ft: targetGainTotalM * FT_PER_M,
+      target_profile: { dist_mi, elev_ft },
+      best_match: ranked.bestMatch,
+    };
+  }
 
   return {
     origin: [round(g.lon[snap.node], 6), round(g.lat[snap.node], 6)],
@@ -206,12 +291,16 @@ async function handleFind(req, progress) {
     },
     capped: ranked.capped,
     relaxed: ranked.relaxed,
+    safety_relaxed: ranked.safetyRelaxed,
+    safety_gain_relaxed: ranked.safetyGainRelaxed,
+    avoid_busy_roads: avoidBusy,
     truncated: ranked.truncated,
     effective_gain_ft: Math.round(ranked.effectiveGainM * FT_PER_M),
     requested_gain_ft: Math.round(targetGainTotalM * FT_PER_M),
     max_gain_ft: Math.round(ranked.maxGainM * FT_PER_M),
     n_candidates: routes.length,
     n_feasible: ranked.nFeasible,
+    course: courseOut,
     search: {
       expansions: search.expansions,
       hit_cap: search.hitCap,
@@ -279,7 +368,7 @@ async function buildRegion(lat, lon, radius, progress) {
 
 const IDB_NAME = "routefinder";
 const IDB_VERSION = 1;
-const IDB_SCHEMA = 1;
+const IDB_SCHEMA = 3;
 const IDB_MAX_REGIONS = 4;
 const IDB_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -400,6 +489,8 @@ async function loadRegionFromIdb(lat, lon, radius) {
       indptr: rec.indptr,
       to: rec.to,
       length: rec.length,
+      stress: rec.stress,
+      cost: rec.cost,
       delev: null,
       compSize: rec.compSize,
       edgeCount: rec.edgeCount,
@@ -408,6 +499,9 @@ async function loadRegionFromIdb(lat, lon, radius) {
     if (!g.delev) {
       g.delev = new Float64Array(g.to.length);
       computeDelev(g);
+    }
+    if (!g.stress || !g.cost || g.cost.length !== g.to.length) {
+      computeEdgeCost(g);
     }
     return {
       lat: rec.lat0,
@@ -441,6 +535,8 @@ async function saveRegionToIdb(region) {
     indptr: g.indptr,
     to: g.to,
     length: g.length,
+    stress: g.stress,
+    cost: g.cost,
     elev: g.elev,
     compSize: g.compSize,
     edgeCount: g.edgeCount,
@@ -606,7 +702,8 @@ function bboxFor(lat, lon, radius) {
 function overpassQuery(lat, lon, radius) {
   const highways =
     "footway|path|track|bridleway|cycleway|steps|pedestrian|living_street|" +
-    "residential|service|unclassified|tertiary|secondary|primary|trunk|road|corridor";
+    "residential|service|unclassified|tertiary|secondary|primary|trunk|road|corridor|" +
+    "tertiary_link|secondary_link|primary_link|trunk_link";
   return (
     `[out:json][timeout:90];` +
     `way(around:${Math.round(radius)},${lat},${lon})["highway"~"^(${highways})$"]` +
@@ -704,7 +801,7 @@ function buildGraph(raw) {
     const refs = [];
     for (const id of way.nodes) if (raw.nodes.has(id)) refs.push(id);
     if (refs.length < 2) continue;
-    goodWays.push(refs);
+    goodWays.push({ refs, stress: SAFETY.classifyWay(way.tags) });
     for (const id of refs) used.add(id);
   }
 
@@ -724,7 +821,8 @@ function buildGraph(raw) {
   }
 
   const edgeMap = new Map();
-  for (const refs of goodWays) {
+  for (const way of goodWays) {
+    const refs = way.refs;
     for (let j = 1; j < refs.length; j++) {
       const ia = index.get(refs[j - 1]);
       const ib = index.get(refs[j]);
@@ -732,10 +830,15 @@ function buildGraph(raw) {
       const a = ia < ib ? ia : ib;
       const b = ia < ib ? ib : ia;
       const key = a * n + b;
-      if (edgeMap.has(key)) continue;
+      const existing = edgeMap.get(key);
+      if (existing) {
+        // If two ways share a segment, prefer the safer one.
+        if (way.stress < existing.stress) existing.stress = way.stress;
+        continue;
+      }
       const d = haversine(lat[a], lon[a], lat[b], lon[b]);
       if (d < 0.05) continue;
-      edgeMap.set(key, d);
+      edgeMap.set(key, { d, stress: way.stress });
     }
   }
 
@@ -743,13 +846,15 @@ function buildGraph(raw) {
   const src = new Int32Array(m);
   const dst = new Int32Array(m);
   const len = new Float64Array(m);
+  const edgeStress = new Uint8Array(m);
   let k = 0;
-  for (const [key, d] of edgeMap) {
+  for (const [key, info] of edgeMap) {
     const a = Math.floor(key / n);
     const b = key - a * n;
     src[k] = a;
     dst[k] = b;
-    len[k] = d;
+    len[k] = info.d;
+    edgeStress[k] = info.stress;
     k++;
   }
 
@@ -763,14 +868,20 @@ function buildGraph(raw) {
 
   const to = new Int32Array(m * 2);
   const length = new Float64Array(m * 2);
+  const stress = new Uint8Array(m * 2);
+  const cost = new Float64Array(m * 2);
   const cursor = indptr.slice(0, n);
   for (let i = 0; i < m; i++) {
     let p = cursor[src[i]]++;
     to[p] = dst[i];
     length[p] = len[i];
+    stress[p] = edgeStress[i];
+    cost[p] = len[i] * SAFETY.costMultiplier(edgeStress[i]);
     p = cursor[dst[i]]++;
     to[p] = src[i];
     length[p] = len[i];
+    stress[p] = edgeStress[i];
+    cost[p] = len[i] * SAFETY.costMultiplier(edgeStress[i]);
   }
 
   const g = {
@@ -781,6 +892,8 @@ function buildGraph(raw) {
     indptr,
     to,
     length,
+    stress,
+    cost,
     delev: new Float64Array(m * 2),
     compSize: componentSizes(n, src, dst),
     edgeCount: m,
@@ -831,6 +944,17 @@ function computeDelev(g) {
     for (let p = start; p < end; p++) {
       g.delev[p] = g.elev[g.to[p]] - eu;
     }
+  }
+}
+
+function computeEdgeCost(g) {
+  const m = g.length.length;
+  if (!g.stress || g.stress.length !== m) {
+    g.stress = new Uint8Array(m).fill(2);
+  }
+  g.cost = new Float64Array(m);
+  for (let p = 0; p < m; p++) {
+    g.cost[p] = g.length[p] * SAFETY.costMultiplier(g.stress[p]);
   }
 }
 
@@ -1157,16 +1281,18 @@ class LabelStore {
     this.node = new Int32Array(cap);
     this.dist = new Float64Array(cap);
     this.gain = new Float32Array(cap);
+    this.cost = new Float64Array(cap);
     this.parent = new Int32Array(cap);
     this.alive = new Uint8Array(cap);
   }
 
-  add(node, dist, gain, parent) {
+  add(node, dist, gain, parent, cost) {
     if (this.size === this.cap) this.grow();
     const i = this.size++;
     this.node[i] = node;
     this.dist[i] = dist;
     this.gain[i] = gain;
+    this.cost[i] = cost;
     this.parent[i] = parent;
     this.alive[i] = 1;
     return i;
@@ -1177,6 +1303,7 @@ class LabelStore {
     const node = new Int32Array(cap); node.set(this.node); this.node = node;
     const dist = new Float64Array(cap); dist.set(this.dist); this.dist = dist;
     const gain = new Float32Array(cap); gain.set(this.gain); this.gain = gain;
+    const cost = new Float64Array(cap); cost.set(this.cost); this.cost = cost;
     const parent = new Int32Array(cap); parent.set(this.parent); this.parent = parent;
     const alive = new Uint8Array(cap); alive.set(this.alive); this.alive = alive;
     this.cap = cap;
@@ -1248,12 +1375,14 @@ class MinHeap {
 function boundedSearch(g, origin, targetOut, opts) {
   const lo = targetOut * (1 - opts.tol);
   const hi = targetOut * (1 + opts.tol);
+  const avoid = !!opts.avoidBusy;
+  const dedupCost = avoid ? (opts.dedupCost || 15) : 0;
   const L = new LabelStore();
   const perNode = new Array(g.n).fill(null);
   const heap = new MinHeap();
   let candidates = [];
 
-  const originId = L.add(origin, 0, 0, -1);
+  const originId = L.add(origin, 0, 0, -1, 0);
   perNode[origin] = [originId];
   heap.push(0, originId);
 
@@ -1261,9 +1390,10 @@ function boundedSearch(g, origin, targetOut, opts) {
   let hitCap = false;
 
   while (heap.size) {
-    const [d, lid] = heap.pop();
+    const [key, lid] = heap.pop();
     if (!L.alive[lid]) continue;
 
+    const d = L.dist[lid];
     if (d >= lo) candidates.push(lid);
 
     expansions++;
@@ -1274,6 +1404,7 @@ function boundedSearch(g, origin, targetOut, opts) {
 
     const u = L.node[lid];
     const baseGain = L.gain[lid];
+    const baseCost = L.cost[lid];
     const start = g.indptr[u];
     const end = g.indptr[u + 1];
 
@@ -1282,6 +1413,7 @@ function boundedSearch(g, origin, targetOut, opts) {
       const nd = d + g.length[p];
       if (nd > hi) continue;
       const ng = baseGain + Math.abs(g.delev[p]);
+      const nc = baseCost + (avoid ? g.cost[p] : g.length[p]);
 
       const ids = perNode[v];
       let dup = false;
@@ -1289,7 +1421,8 @@ function boundedSearch(g, origin, targetOut, opts) {
         for (let j = 0; j < ids.length; j++) {
           const oid = ids[j];
           if (Math.abs(L.dist[oid] - nd) <= opts.dedupD &&
-              Math.abs(L.gain[oid] - ng) <= opts.dedupG) {
+              Math.abs(L.gain[oid] - ng) <= opts.dedupG &&
+              (!avoid || L.cost[oid] <= nc + dedupCost)) {
             dup = true;
             break;
           }
@@ -1297,13 +1430,13 @@ function boundedSearch(g, origin, targetOut, opts) {
       }
       if (dup) continue;
 
-      const nid = L.add(v, nd, ng, lid);
+      const nid = L.add(v, nd, ng, lid, nc);
       if (perNode[v]) perNode[v].push(nid);
       else perNode[v] = [nid];
       if (perNode[v].length > opts.maxLabelsPerNode) {
-        perNode[v] = capLabels(perNode[v], L, opts.maxLabelsPerNode);
+        perNode[v] = capLabels(perNode[v], L, opts.maxLabelsPerNode, avoid);
       }
-      heap.push(nd, nid);
+      heap.push(nc, nid);
     }
   }
 
@@ -1334,13 +1467,32 @@ function boundedSearch(g, origin, targetOut, opts) {
   };
 }
 
-function capLabels(ids, L, maxN) {
+function capLabels(ids, L, maxN, avoid) {
   if (ids.length <= maxN) return ids;
   const order = ids.slice().sort((a, b) => L.gain[a] - L.gain[b]);
-  const step = order.length / maxN;
   const keep = new Set();
-  for (let j = 0; j < maxN; j++) {
-    keep.add(order[Math.min(Math.floor(j * step), order.length - 1)]);
+  if (avoid) {
+    // Keep gain diversity, but pick the cheapest (quietest) label in each bin
+    // so busy-road alternatives don't crowd out safe ones.
+    for (let j = 0; j < maxN; j++) {
+      const start = Math.floor((j * order.length) / maxN);
+      const end = Math.min(order.length, Math.max(start + 1, Math.floor(((j + 1) * order.length) / maxN)));
+      let best = -1;
+      for (let i = start; i < end; i++) {
+        const id = order[i];
+        if (best < 0 ||
+            L.cost[id] < L.cost[best] - 1e-6 ||
+            (Math.abs(L.cost[id] - L.cost[best]) <= 1e-6 && L.dist[id] < L.dist[best])) {
+          best = id;
+        }
+      }
+      if (best >= 0) keep.add(best);
+    }
+  } else {
+    const step = order.length / maxN;
+    for (let j = 0; j < maxN; j++) {
+      keep.add(order[Math.min(Math.floor(j * step), order.length - 1)]);
+    }
   }
   const kept = [];
   for (const id of ids) {
@@ -1387,6 +1539,70 @@ function buildRouteRecords(g, search, origin, opts) {
   const pairRoutes = buildPairRouteRecords(g, search.labels, search.perNode, opts, 1500);
   const loopRoutes = buildFundamentalLoopRecords(g, origin, opts, 1500);
   return sampleByGainDistance(pairRoutes.concat(loopRoutes), 3000);
+}
+
+// Full ordered distance/elevation series for a closed route. The profile
+// matcher needs the actual sequence, not just aggregate gain.
+function routeSeries(g, nodes) {
+  const m = nodes.length;
+  const dist = new Float64Array(m);
+  const elev = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    elev[i] = g.elev[nodes[i]];
+    if (i > 0) {
+      dist[i] = dist[i - 1] + haversine(
+        g.lat[nodes[i - 1]], g.lon[nodes[i - 1]],
+        g.lat[nodes[i]], g.lon[nodes[i]]
+      );
+    }
+  }
+  return { dist, elev };
+}
+
+function edgeInfo(g, u, v) {
+  const start = g.indptr[u];
+  const end = g.indptr[u + 1];
+  for (let p = start; p < end; p++) {
+    if (g.to[p] === v) {
+      return { length: g.length[p], stress: g.stress ? g.stress[p] : 2 };
+    }
+  }
+  return { length: 0, stress: 2 };
+}
+
+// Aggregate traffic exposure along the ordered route nodes. Uses true segment
+// lengths so the longest continuous busy stretch is meaningful.
+function routeStressMetrics(g, nodes) {
+  let totalM = 0;
+  let stressM = 0;
+  let busyM = 0;
+  let veryBusyM = 0;
+  let maxBusyRunM = 0;
+  let runM = 0;
+  for (let i = 1; i < nodes.length; i++) {
+    const info = edgeInfo(g, nodes[i - 1], nodes[i]);
+    const len = info.length;
+    totalM += len;
+    stressM += len * info.stress;
+    if (info.stress >= SAFETY.BUSY_STRESS) {
+      busyM += len;
+      runM += len;
+      if (runM > maxBusyRunM) maxBusyRunM = runM;
+    } else {
+      runM = 0;
+    }
+    if (info.stress >= SAFETY.VERY_BUSY_STRESS) veryBusyM += len;
+  }
+  return {
+    totalM,
+    stressM,
+    busyM,
+    veryBusyM,
+    maxBusyRunM,
+    busyShare: totalM > 0 ? busyM / totalM : 0,
+    veryBusyShare: totalM > 0 ? veryBusyM / totalM : 0,
+    stressPerM: totalM > 0 ? stressM / totalM : 0,
+  };
 }
 
 function buildPairRouteRecords(g, L, perNode, opts, maxN) {
@@ -1446,7 +1662,7 @@ function buildPairRouteRecords(g, L, perNode, opts, maxN) {
     p.key = `p:${p.i}:${p.j}`;
     p.nodes = closedRouteNodes(L, p.i, p.j);
   }
-  return profileCandidates(g, picked);
+  return profileCandidates(g, picked, opts);
 }
 
 // One plain Dijkstra to the target distance, then every non-tree edge closes a
@@ -1510,15 +1726,33 @@ function buildFundamentalLoopRecords(g, origin, opts, maxN) {
     c.key = `l:${c.u}:${c.v}`;
     c.nodes = treeCycleNodes(parent, c.u, c.v);
   }
-  return profileCandidates(g, picked);
+  return profileCandidates(g, picked, opts);
 }
 
-function profileCandidates(g, candidates) {
+function profileCandidates(g, candidates, opts) {
   const routes = [];
+  const courseTemplate = opts && opts.courseTemplate;
   for (const c of candidates) {
     if (!c.nodes || c.nodes.length < 3) continue;
     const metrics = profileMetrics(g, c.nodes, c.distanceM, false);
     if (!metrics) continue;
+    const traffic = routeStressMetrics(g, c.nodes);
+
+    let shapeErr;
+    let match;
+    if (courseTemplate) {
+      const series = routeSeries(g, c.nodes);
+      const shape = RouteCourse.shapeFromSeries(
+        series.dist,
+        series.elev,
+        metrics.gainM,
+        RouteCourse.SHAPE_SAMPLES
+      );
+      const cmp = RouteCourse.compareShape(shape, courseTemplate.shape);
+      shapeErr = cmp.error;
+      match = RouteCourse.matchPercent(cmp.error);
+    }
+
     routes.push({
       key: c.key,
       nodes: c.nodes,
@@ -1528,6 +1762,15 @@ function profileCandidates(g, candidates) {
       gainPerM: metrics.gainM / Math.max(1, metrics.distanceM),
       nEff: metrics.nEff,
       largestShare: metrics.largestShare,
+      shapeErr,
+      match,
+      stressM: traffic.stressM,
+      busyM: traffic.busyM,
+      veryBusyM: traffic.veryBusyM,
+      busyShare: traffic.busyShare,
+      veryBusyShare: traffic.veryBusyShare,
+      maxBusyRunM: traffic.maxBusyRunM,
+      stressPerM: traffic.stressPerM,
     });
   }
   return routes;
@@ -1574,13 +1817,17 @@ function profileMetrics(g, nodes, distanceM, mirror = true) {
   }
 
   const climbs = segmentClimbs(series, MIN_CLIMB_M, MIN_DESCENT_M);
+  const maxClimb = climbs.length ? Math.max(...climbs) : 0;
+  const major = maxClimb > 0
+    ? climbs.filter((v) => v >= maxClimb * MIN_MAJOR_CLIMB_SHARE)
+    : [];
   let nEff = 0;
   let largestShare = 0;
-  if (climbs.length) {
+  if (major.length) {
     let sum = 0;
     let sumSq = 0;
     let max = 0;
-    for (const v of climbs) {
+    for (const v of major) {
       sum += v;
       sumSq += v * v;
       if (v > max) max = v;
@@ -1591,7 +1838,14 @@ function profileMetrics(g, nodes, distanceM, mirror = true) {
     }
   }
 
-  return { distanceM, gainM: gain, nEff, largestShare };
+  return {
+    distanceM,
+    gainM: gain,
+    nEff,
+    largestShare,
+    nClimbs: climbs.length,
+    nClimbsMajor: major.length,
+  };
 }
 
 function segmentClimbs(elev, minGain, minDescent) {
@@ -1678,17 +1932,33 @@ function sampleIndices(n, max) {
 
 /* ---------- ranking ---------- */
 
+function isQuietRoute(r, maxShare, maxRunM) {
+  return (r.busyShare || 0) <= maxShare && (r.maxBusyRunM || 0) <= maxRunM;
+}
+
+function safetyError(r) {
+  const busy = Number.isFinite(r.busyShare) ? r.busyShare : 0;
+  const very = Number.isFinite(r.veryBusyShare) ? r.veryBusyShare : 0;
+  const run = Number.isFinite(r.maxBusyRunM) ? r.maxBusyRunM : 0;
+  return busy + 0.6 * very + Math.min(0.4, run / 500) * 0.15;
+}
+
 function rankRoutes(routes, L, opts) {
+  const course = opts.courseTemplate;
+  const avoid = !!opts.avoidBusy;
   const gains = routes.map((r) => r.gainM);
   const maxGain = Math.max(...gains);
-  const requested = opts.targetGainTotalM;
-  const capped = requested > maxGain * 1.02;
+  const requested = course
+    ? Math.max(opts.targetGainTotalM, 1)
+    : opts.targetGainTotalM;
+  const flatCourse = !!course && opts.targetGainTotalM < 2;
+  const capped = !flatCourse && requested > maxGain * 1.02;
   let effective = capped ? maxGain : requested;
   if (effective <= 0) effective = maxGain || 1;
 
   const under = opts.gainTolerance + (capped ? 0.12 : 0);
-  const lo = effective * (1 - under);
-  const hi = effective * (1 + opts.overGainTolerance);
+  const lo = flatCourse ? 0 : effective * (1 - under);
+  const hi = flatCourse ? Infinity : effective * (1 + opts.overGainTolerance);
 
   let feasible = routes.filter((r) => r.gainM >= lo && r.gainM <= hi);
   let relaxed = false;
@@ -1700,20 +1970,79 @@ function rankRoutes(routes, L, opts) {
     relaxed = true;
   }
 
-  const nEffPos = normalize(feasible.map((r) => r.nEff));
-  const sharePos = normalize(feasible.map((r) => r.largestShare));
-  const targetTerrain = opts.terrain === "climb" ? 0 : opts.terrain === "rolling" ? 1 : 0.5;
+  let safetyRelaxed = false;
+  let safetyGainRelaxed = false;
+  if (avoid) {
+    // Prefer genuinely quiet routes. If the gain band has no quiet options
+    // (for example, a flat race-course target on a rolling local network),
+    // look across every distance-valid candidate before falling back to busy
+    // roads. That keeps safe backroads with a looser gain match from being
+    // replaced by a highway route that merely happens to fit the band.
+    const strict = feasible.filter((r) => isQuietRoute(r, MAX_BUSY_SHARE, MAX_BUSY_RUN_M));
+    if (strict.length >= MIN_QUIET_ROUTES) {
+      feasible = strict;
+    } else {
+      const byGain = (a, b) =>
+        Math.abs(a.gainM - effective) - Math.abs(b.gainM - effective);
+      const quietAll = routes
+        .filter((r) => isQuietRoute(r, MAX_BUSY_SHARE, MAX_BUSY_RUN_M))
+        .sort(byGain);
+      if (quietAll.length >= MIN_QUIET_ROUTES) {
+        feasible = quietAll;
+        safetyGainRelaxed = true;
+      } else {
+        const widened = routes
+          .filter((r) => isQuietRoute(r, RELAXED_BUSY_SHARE, RELAXED_BUSY_RUN_M))
+          .sort(byGain);
+        if (widened.length >= MIN_QUIET_ROUTES) {
+          feasible = widened;
+        }
+        safetyRelaxed = true;
+      }
+    }
+  }
 
-  const [w1, w2, w3] = opts.weights;
-  for (let i = 0; i < feasible.length; i++) {
-    const r = feasible[i];
-    r.terrainPos = 0.5 * nEffPos[i] + 0.5 * (1 - sharePos[i]);
-    const dErr = Math.abs(r.distanceM - opts.targetDistanceM) / opts.targetDistanceM;
-    const gErr = r.gainM >= effective
-      ? (r.gainM / effective - 1) * opts.overGainPenalty
-      : (effective - r.gainM) / effective;
-    const tErr = Math.abs(r.terrainPos - targetTerrain);
-    r.score = w1 * dErr + w2 * gErr + w3 * tErr;
+  let bestMatch = null;
+  let bestShapeErr = null;
+
+  if (course) {
+    // Distance first, then the course shape, then gain. Shape is an RMS of
+    // gain-normalised profiles, so it is comparable across routes.
+    const [w1, w2, w3] = opts.courseWeights || [0.45, 0.22, 0.33];
+    for (const r of feasible) {
+      const dErr = Math.abs(r.distanceM - opts.targetDistanceM) / opts.targetDistanceM;
+      let gErr;
+      if (flatCourse) {
+        gErr = r.gainM / Math.max(1, maxGain);
+      } else {
+        gErr = r.gainM >= effective
+          ? (r.gainM / effective - 1) * opts.overGainPenalty
+          : (effective - r.gainM) / effective;
+      }
+      const sErr = Number.isFinite(r.shapeErr) ? r.shapeErr : 1;
+      const roadErr = avoid ? safetyError(r) : 0;
+      r.score = w1 * dErr + w2 * gErr + w3 * sErr + SAFETY_WEIGHT * roadErr;
+      if (bestShapeErr === null || sErr < bestShapeErr) {
+        bestShapeErr = sErr;
+        bestMatch = r.match;
+      }
+    }
+  } else {
+    const nEffPos = normalize(feasible.map((r) => r.nEff));
+    const sharePos = normalize(feasible.map((r) => r.largestShare));
+    const targetTerrain = opts.terrain === "climb" ? 0 : opts.terrain === "rolling" ? 1 : 0.5;
+    const [w1, w2, w3] = opts.weights;
+    for (let i = 0; i < feasible.length; i++) {
+      const r = feasible[i];
+      r.terrainPos = 0.5 * nEffPos[i] + 0.5 * (1 - sharePos[i]);
+      const dErr = Math.abs(r.distanceM - opts.targetDistanceM) / opts.targetDistanceM;
+      const gErr = r.gainM >= effective
+        ? (r.gainM / effective - 1) * opts.overGainPenalty
+        : (effective - r.gainM) / effective;
+      const tErr = Math.abs(r.terrainPos - targetTerrain);
+      const roadErr = avoid ? safetyError(r) : 0;
+      r.score = w1 * dErr + w2 * gErr + w3 * tErr + SAFETY_WEIGHT * roadErr;
+    }
   }
 
   feasible.sort((a, b) => a.score - b.score);
@@ -1761,10 +2090,14 @@ function rankRoutes(routes, L, opts) {
     routes: selected,
     capped,
     relaxed,
+    safetyRelaxed,
+    safetyGainRelaxed,
     effectiveGainM: effective,
     maxGainM: maxGain,
     nFeasible: feasible.length,
     truncated,
+    bestMatch,
+    bestShapeErr,
   };
 }
 
