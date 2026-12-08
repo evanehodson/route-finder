@@ -99,6 +99,16 @@
     cursor: pointer;
   }
 
+  .match {
+    display: flex; align-items: center; gap: 7px; margin: 14px 0 2px;
+    font-size: 12px; font-weight: 600; color: var(--ink);
+    cursor: pointer; user-select: none;
+  }
+  .match input {
+    width: 14px; height: 14px; margin: 0; accent-color: var(--accent);
+    cursor: pointer;
+  }
+
   .seg { display: flex; gap: 2px; background: #eef1f3; border-radius: 7px; padding: 2px; }
   .seg button {
     border: 0; background: transparent; color: var(--muted); font-size: 10px;
@@ -226,10 +236,6 @@
   <div class="field" id="goalField">
     <div class="fhead">
       <span class="flabel">Terrain</span>
-      <div class="seg" id="modeSwitch">
-        <button data-mode="terrain" class="on">Terrain</button>
-        <button data-mode="course">Race course</button>
-      </div>
     </div>
 
     <div id="terrainFields">
@@ -244,8 +250,13 @@
       <div class="ticks"><span>Rolling</span><span>Big climb</span></div>
     </div>
 
+    <label class="match" title="Match the elevation profile of a race course instead of the terrain sliders.">
+      <input type="checkbox" id="courseToggle">
+      <span>Match a race course</span>
+    </label>
+
     <div id="courseFields" hidden>
-      <div class="fhead" style="margin-top:10px">
+      <div class="fhead" style="margin-top:4px">
         <span class="flabel">Course</span>
         <div class="seg" id="courseMode">
           <button data-cm="full" class="on">Full</button>
@@ -272,6 +283,6 @@
 <input type="file" id="courseFile" accept=".gpx,application/gpx+xml" hidden>
 <script src="course.js?v=3"></script>
 <script src="courses.js?v=2"></script>
-<script src="app.js?v=16"></script>
+<script src="app.js?v=17"></script>
 </body>
 </html>

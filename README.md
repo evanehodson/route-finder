@@ -72,9 +72,9 @@ The deployable site lives in [`docs/`](docs/):
 
 ### Race-course mode
 
-Choose **Race course** in the **Terrain** control to find a local loop that feels
-like a race. Pick a built-in course (Eugene Half Marathon, Boston Marathon, or NYC
-Marathon) or load your own GPX. Then choose:
+Choose **Match a race course** in the **Terrain** section to find a local loop that
+feels like a race. Pick a built-in course (Eugene Half Marathon, Boston Marathon,
+or NYC Marathon) or load your own GPX. Then choose:
 
 - **Full** — match the whole course, condensed to your run distance.
 - **Section** — drag the handles on the course chart to isolate the stretch you

@@ -251,9 +251,12 @@ el("avoidBusy").addEventListener("change", (e) => {
   setStatus("");
 });
 
-el("modeSwitch").addEventListener("click", (e) => {
-  const b = e.target.closest("button");
-  if (b) setMode(b.getAttribute("data-mode"));
+el("courseToggle").addEventListener("change", (e) => {
+  if (state.busy) {
+    e.target.checked = state.mode === "course";
+    return;
+  }
+  setMode(e.target.checked ? "course" : "terrain");
 });
 
 el("courseMode").addEventListener("click", (e) => {
@@ -569,14 +572,12 @@ function setMode(mode) {
   const next = mode === "course" ? "course" : "terrain";
   if (next === state.mode) return;
   state.mode = next;
-  for (const b of el("modeSwitch").querySelectorAll("button")) {
-    b.classList.toggle("on", b.dataset.mode === state.mode);
-  }
-  el("terrainFields").hidden = state.mode !== "terrain";
-  el("courseFields").hidden = state.mode !== "course";
+  el("courseToggle").checked = next === "course";
+  el("terrainFields").hidden = next !== "terrain";
+  el("courseFields").hidden = next !== "course";
   clearResults();
   setStatus("");
-  if (state.mode === "course") {
+  if (next === "course") {
     renderCourseSelect();
     renderCourseChart();
     renderCourseMeta();
