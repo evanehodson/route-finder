@@ -29,7 +29,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=15";
+const WORKER_URL = "worker.js?v=17";
 
 const COURSE = window.RouteCourse;
 const MI_TO_M = COURSE ? COURSE.MI_TO_M : 1609.344;
@@ -250,6 +250,59 @@ el("avoidBusy").addEventListener("change", (e) => {
   clearResults();
   setStatus("");
 });
+
+// Notes can offer a one-click escape hatch when the quiet-route filter had to
+// loosen the gain match: re-run without the busy-road filter.
+el("notes").addEventListener("click", (e) => {
+  const b = e.target.closest(".note-action");
+  if (!b || state.busy) return;
+  const cb = el("avoidBusy");
+  cb.checked = false;
+  cb.dispatchEvent(new Event("change", { bubbles: true }));
+  findRoutes();
+});
+
+/* ---------- collapsible panel ---------- */
+
+function setPanelCollapsed(collapsed) {
+  const panel = document.querySelector(".panel");
+  const btn = el("panelToggle");
+  if (!panel || !btn) return;
+  panel.classList.toggle("collapsed", collapsed);
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  const label = collapsed ? "Expand panel" : "Minimize panel";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+}
+
+el("panelToggle").addEventListener("click", () => {
+  const panel = document.querySelector(".panel");
+  setPanelCollapsed(!panel.classList.contains("collapsed"));
+});
+
+// Swipe down on the header to minimize, swipe up to restore. Only the header
+// reacts, so scrolling the panel body and dragging sliders are unaffected.
+(() => {
+  const head = document.querySelector(".panel-head");
+  if (!head) return;
+  let start = null;
+  head.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) {
+      start = null;
+      return;
+    }
+    start = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  }, { passive: true });
+  head.addEventListener("touchend", (e) => {
+    if (!start) return;
+    const t = e.changedTouches[0];
+    const dy = t.clientY - start.y;
+    const dx = t.clientX - start.x;
+    start = null;
+    if (Math.abs(dy) < 30 || Math.abs(dy) <= Math.abs(dx)) return;
+    setPanelCollapsed(dy > 0);
+  }, { passive: true });
+})();
 
 el("courseToggle").addEventListener("change", (e) => {
   if (state.busy) {
@@ -542,10 +595,6 @@ function renderCourseMeta() {
     ? `${courseMi.toFixed(1)} mi · ${fmt(sectionGainFt)} ft`
     : `${(lo * courseMi).toFixed(1)}–${(hi * courseMi).toFixed(1)} mi · ${fmt(sectionGainFt)} ft`;
   meta.innerHTML = `<b>${part}</b> → ${distanceText(state.distance)} run · <b>${fmt(targetGainFt)} ft</b> target`;
-  const source = document.createElement("span");
-  source.className = "course-source";
-  source.textContent = `${course.sourceLabel || "Course profile"} · as raced`;
-  meta.appendChild(source);
 
   const netFt = (template.section[template.section.length - 1][1] -
     template.section[0][1]) * FT_PER_M;
@@ -768,10 +817,10 @@ function renderResults(data, secs) {
   }
   if (data.avoid_busy_roads && data.safety_relaxed) {
     notes.insertAdjacentHTML("beforeend",
-      `<div class="note">Few quiet routes fit here; showing the quietest options. Some still include busy-road stretches.</div>`);
+      `<div class="note">Few quiet routes fit here; showing the quietest options. Some still include busy-road stretches. <button type="button" class="note-action" title="Search again without the busy-road filter">Show all matches</button></div>`);
   } else if (data.avoid_busy_roads && data.safety_gain_relaxed) {
     notes.insertAdjacentHTML("beforeend",
-      `<div class="note">Few quiet routes match the target elevation here; showing safer routes with a looser gain match.</div>`);
+      `<div class="note">Few quiet routes match the target elevation here; showing safer routes with a looser gain match. <button type="button" class="note-action" title="Search again without the busy-road filter">Show gain matches</button></div>`);
   }
   if (data.search && data.search.hit_cap) {
     notes.insertAdjacentHTML("beforeend",

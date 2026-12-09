@@ -61,11 +61,12 @@ The deployable site lives in [`docs/`](docs/):
    multiplied by a traffic-stress score, so the search prefers paths, sidewalks,
    and quiet streets while still allowing short busy-road connectors.
 5. **Ranking** — in terrain mode: distance, then asymmetric gain error, then
-   terrain position. In course mode: distance, then elevation-shape match, then
-   gain. Busy-road exposure is penalized in both modes, and routes with more
-   than ~12% busy-road distance (or a continuous busy stretch over ~200 m) are
-   filtered out when quieter alternatives exist. Unreachable gain is capped to
-   the closest achievable and reported in the UI.
+   terrain position. In course mode: distance, gain fit, and elevation-shape
+   match, with the list shown best match first. Busy-road exposure is penalized
+   in both modes, and routes with more than ~12% busy-road distance (or a
+   continuous busy stretch over ~200 m) are filtered out when quieter
+   alternatives exist. Unreachable gain is capped to the closest achievable and
+   reported in the UI.
 6. **Results** — distance + gain in the selected unit, elevation profile, map
    line, and GPX download. The download includes elevation, so a saved loop can
    be re-imported as a course. Every route starts and ends at the same point.
@@ -87,7 +88,11 @@ topology is allowed — loop, lollipop, or out-and-back — and the whole route
 profile is compared against the one-way reference. Shape matching normalizes
 each profile by its gain and accepts the better of the candidate's forward or
 reverse orientation, so a loop that runs the hills in the opposite direction is
-not penalized.
+not penalized. Results are listed best match first.
+
+When the quiet-route filter has to loosen the gain match, the note offers
+**Show gain matches**, which re-runs the search with the busy-road filter off so
+you can see the closer elevation matches even if they use busier roads.
 
 One caveat: a closed route must return to its start, so it cannot reproduce a
 large net elevation change. Point-to-point downhill courses such as Boston score
@@ -240,7 +245,8 @@ different clips don't collide. See `.env.example` for a starter file.
 
 Open <http://127.0.0.1:8010>. Press **Use my location** (or tap the map) to set a
 start, pick distance / gain / terrain, and press **Find routes**. Each result has
-a **GPX** button.
+a **GPX** button. The panel minimizes with its header button or a downward swipe
+on its header on mobile.
 
 `POST /api/routes`:
 

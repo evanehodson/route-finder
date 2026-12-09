@@ -2045,7 +2045,17 @@ function rankRoutes(routes, L, opts) {
     }
   }
 
-  feasible.sort((a, b) => a.score - b.score);
+  if (course) {
+    // The UI presents the elevation-shape match prominently, so list the best
+    // match first; use the composite score only to break ties.
+    feasible.sort((a, b) => {
+      const am = Number.isFinite(a.match) ? a.match : -1;
+      const bm = Number.isFinite(b.match) ? b.match : -1;
+      return bm - am || a.score - b.score;
+    });
+  } else {
+    feasible.sort((a, b) => a.score - b.score);
+  }
 
   const selected = [];
   const cores = [];
@@ -2084,6 +2094,16 @@ function rankRoutes(routes, L, opts) {
       cores.push(core);
       selected.push(r);
     }
+  }
+
+  // Overlap pruning runs in threshold passes, so restore the intended display
+  // order after it: best course match first, composite score as the tie-break.
+  if (course) {
+    selected.sort((a, b) => {
+      const am = Number.isFinite(a.match) ? a.match : -1;
+      const bm = Number.isFinite(b.match) ? b.match : -1;
+      return bm - am || a.score - b.score;
+    });
   }
 
   return {
