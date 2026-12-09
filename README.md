@@ -90,6 +90,12 @@ each profile by its gain and accepts the better of the candidate's forward or
 reverse orientation, so a loop that runs the hills in the opposite direction is
 not penalized. Results are listed best match first.
 
+When no route comes close to the section's gain — a low-gain course at a
+mountain trailhead, for example — the list falls back to the routes with the
+closest hill **shapes**, not the flattest routes, so a big-climb section still
+surfaces the local climbs. Those routes may climb well above the course target;
+the note says so.
+
 When the quiet-route filter has to loosen the gain match, the note offers
 **Show gain matches**, which re-runs the search with the busy-road filter off so
 you can see the closer elevation matches even if they use busier roads.

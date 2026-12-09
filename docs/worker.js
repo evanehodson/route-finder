@@ -2054,10 +2054,18 @@ function rankRoutes(routes, L, opts) {
   let feasible = routes.filter((r) => r.gainM >= lo && r.gainM <= hi);
   let relaxed = false;
   if (feasible.length < opts.minFeasible) {
-    feasible = routes
-      .slice()
-      .sort((a, b) => Math.abs(a.gainM - effective) - Math.abs(b.gainM - effective))
-      .slice(0, opts.minFeasible);
+    // Too few routes sit in the target gain band. In course mode the profile
+    // shape is the point, so fill from the routes whose shapes look most like
+    // the course. Filling by closest raw gain would surface the flattest
+    // options and hide the climbs the runner actually wants.
+    const inBand = new Set(feasible);
+    const shapeErr = (r) => (Number.isFinite(r.shapeErr) ? r.shapeErr : 1);
+    const gainErr = (r) => Math.abs(r.gainM - effective);
+    const cmp = course
+      ? (a, b) => shapeErr(a) - shapeErr(b)
+      : (a, b) => gainErr(a) - gainErr(b);
+    const fill = routes.filter((r) => !inBand.has(r)).sort(cmp);
+    feasible = feasible.slice().sort(cmp).concat(fill).slice(0, opts.minFeasible);
     relaxed = true;
   }
 

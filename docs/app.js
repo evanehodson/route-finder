@@ -29,7 +29,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=21";
+const WORKER_URL = "worker.js?v=22";
 
 const COURSE = window.RouteCourse;
 const MI_TO_M = COURSE ? COURSE.MI_TO_M : 1609.344;
@@ -1263,21 +1263,25 @@ function renderResults(data, secs) {
       `<div class="note">Start moved ${km} km to the nearest connected network.</div>`);
     setOrigin({ lng: data.origin[0], lat: data.origin[1] }, false, true);
   }
+  const quietGainNote = !!(data.avoid_busy_roads && data.safety_gain_relaxed);
   if (data.capped) {
     notes.insertAdjacentHTML("beforeend", isCourse
       ? `<div class="note">The biggest climbs here reach ~${fmt(data.max_gain_ft)} ft; the course target is ~${fmt(data.requested_gain_ft)} ft, so these are the closest matches.</div>`
       : `<div class="note">Only ~${maxGainText} of gain is reachable here (~${shortfallText} short); showing the closest achievable.</div>`);
-  } else if (data.relaxed) {
+  } else if (data.relaxed && !quietGainNote) {
     notes.insertAdjacentHTML("beforeend", isCourse
-      ? `<div class="note">Few routes here land near the course's ~${fmt(data.requested_gain_ft)} ft gain; showing the closest elevation shapes.</div>`
+      ? `<div class="note">Few routes here land near the course's ~${fmt(data.requested_gain_ft)} ft gain; showing the routes with the closest hill shapes.</div>`
       : `<div class="note">Few routes land near ${requestedGainText} here; showing the closest matches.</div>`);
   }
   if (data.avoid_busy_roads && data.safety_relaxed) {
     notes.insertAdjacentHTML("beforeend",
       `<div class="note">Few quiet routes fit here; showing the quietest options. Some still include busy-road stretches. <button type="button" class="note-action" title="Search again without the busy-road filter">Show all matches</button></div>`);
-  } else if (data.avoid_busy_roads && data.safety_gain_relaxed) {
+  } else if (quietGainNote) {
+    const quietGainText = isCourse
+      ? `Few quiet routes match the course's ~${fmt(data.requested_gain_ft)} ft gain; showing the quietest hill shapes.`
+      : "Few quiet routes match the target gain here; showing the quietest options with a looser gain match.";
     notes.insertAdjacentHTML("beforeend",
-      `<div class="note">Few quiet routes match the target elevation here; showing safer routes with a looser gain match. <button type="button" class="note-action" title="Search again without the busy-road filter">Show gain matches</button></div>`);
+      `<div class="note">${quietGainText} <button type="button" class="note-action" title="Search again without the busy-road filter">Show gain matches</button></div>`);
   }
   if (data.search && data.search.hit_cap) {
     notes.insertAdjacentHTML("beforeend",
