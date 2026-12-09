@@ -113,6 +113,9 @@
     if (speed !== null) {
       if (speed >= 55) stress = clampStress(stress + 2);
       else if (speed >= 45) stress = clampStress(stress + 1);
+      // A 30+ mph road with no mapped sidewalk is a traffic road even when its
+      // class looks moderate — canyon roads and rural collectors live here.
+      else if (speed >= 30 && !hasSidewalk(tags)) stress = clampStress(stress + 1);
       else if (speed <= 25) stress = clampStress(stress - 1);
     }
 

@@ -67,6 +67,21 @@ test("speed and lanes modify road stress", () => {
   assert.equal(RS.classifyWay({ highway: "residential", maxspeed: "20 mph" }), 0);
 });
 
+test("30 mph roads without a sidewalk are not quiet", () => {
+  // Millcreek Canyon Road: tertiary, 30 mph, no sidewalk tag. It is the busy
+  // main road even though the class alone would rate it moderate.
+  assert.equal(RS.classifyWay({ highway: "tertiary", maxspeed: "30 mph" }), 3);
+  assert.equal(RS.classifyWay({ highway: "secondary", maxspeed: "30 mph" }), 4);
+  assert.equal(RS.classifyWay({ highway: "residential", maxspeed: "30 mph" }), 2);
+  // A mapped sidewalk keeps a slow in-town road comfortable.
+  assert.equal(
+    RS.classifyWay({ highway: "tertiary", maxspeed: "30 mph", sidewalk: "yes" }),
+    2
+  );
+  // 25 mph and below stays quiet.
+  assert.equal(RS.classifyWay({ highway: "tertiary", maxspeed: "25 mph" }), 1);
+});
+
 test("search cost rises with stress", () => {
   assert.equal(RS.costMultiplier(0), 1);
   assert.equal(RS.costMultiplier(1), 1);

@@ -6,7 +6,7 @@
  * API key, or prebuilt region file is required.
  */
 
-importScripts("course.js?v=3", "safety.js?v=3");
+importScripts("course.js?v=3", "safety.js?v=4");
 
 const SAFETY = self.RouteSafety;
 const MI_TO_M = 1609.344;

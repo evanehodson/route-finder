@@ -118,6 +118,9 @@ Each OSM way gets a 0–5 stress score from its `highway` class plus any
 - A sidewalk lowers an arterial's stress; an explicit `sidewalk=no` raises it.
   A missing sidewalk tag is treated as **unknown**, not unsafe, because OSM
   sidewalk coverage is incomplete.
+- A posted limit of **30 mph or more** raises stress by one when no sidewalk is
+  mapped. A low-speed canyon or rural connector is still a road full of traffic,
+  so it no longer passes as a quiet street just because its limit is low.
 - `sidewalk=separate` does **not** lower the road's score: the road itself is
   still exposed unless you are on the separately mapped path.
 - Speeds at or above 45/55 mph raise stress; 25 mph or slower lowers it. More

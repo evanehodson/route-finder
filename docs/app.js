@@ -29,7 +29,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=20";
+const WORKER_URL = "worker.js?v=21";
 
 const COURSE = window.RouteCourse;
 const MI_TO_M = COURSE ? COURSE.MI_TO_M : 1609.344;
