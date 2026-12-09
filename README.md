@@ -143,6 +143,18 @@ when it is at least 3%, with the longest continuous busy stretch in its tooltip.
 Turning the toggle off removes the search bias, the filter, and the ranking
 penalty, restoring the raw distance/gain/terrain ranking.
 
+### Basemaps
+
+The **Layers** button at the bottom-left switches the map style; the choice is
+remembered across reloads. Two custom hypsometric sheets — **Classic** and
+**Dusk** — restyle OpenFreeMap Liberty and tint the terrain by elevation with a
+matching hillshade. **Bright**, **Liberty**, and **Positron** are the stock
+OpenFreeMap styles, with a light hillshade added for terrain context. The tint
+rescales to the terrain currently on screen, so pans from flat country to
+mountains keep their full range of color. Routes keep their bright colors on
+every basemap, and the result list (including the active row) is restored after
+a switch.
+
 ### Deploy to GitHub Pages
 
 1. Push this repository to GitHub.

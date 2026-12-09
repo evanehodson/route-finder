@@ -29,7 +29,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=17";
+const WORKER_URL = "worker.js?v=20";
 
 const COURSE = window.RouteCourse;
 const MI_TO_M = COURSE ? COURSE.MI_TO_M : 1609.344;
@@ -41,9 +41,27 @@ const CHART_PAD = 4;
 
 const el = (id) => document.getElementById(id);
 
+const STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
+const BUILTIN_STYLES = {
+  bright: "https://tiles.openfreemap.org/styles/bright",
+  liberty: STYLE_URL,
+  positron: "https://tiles.openfreemap.org/styles/positron",
+};
+
+function readStoredBasemapId() {
+  try {
+    const id = localStorage.getItem("rf-basemap");
+    if (id === "classic" || id === "dusk" || BUILTIN_STYLES[id]) return id;
+  } catch (_) { /* storage can be disabled */ }
+  return "classic";
+}
+
+const initialBasemapId = readStoredBasemapId();
+const initialStyleUrl = BUILTIN_STYLES[initialBasemapId] || STYLE_URL;
+
 const map = new maplibregl.Map({
   container: "map",
-  style: "https://tiles.openfreemap.org/styles/liberty",
+  style: initialStyleUrl,
   center: [0, 20],
   zoom: 2,
   attributionControl: true,
@@ -56,11 +74,369 @@ let originMarker = null;
 
 function emptyFC() { return { type: "FeatureCollection", features: [] }; }
 
-// Subtle topo tint + shaded relief from the same free Terrarium tiles the
-// worker uses for elevation. Inserted under roads and labels so the basemap
-// stays readable.
+// Three custom hypsometric sheets built on Liberty, plus the stock OpenFreeMap
+// styles. Custom options supply their own paper, water, labels, relief bands,
+// and hillshade; built-ins keep their original cartography and add a light
+// hillshade for terrain context.
+const BASEMAPS = {
+  classic: {
+    id: "classic",
+    name: "Classic",
+    style: STYLE_URL,
+    paper: "#f4f1e6",
+    water: "#bcd6e4",
+    waterLine: "#9fc3d4",
+    land: "#dfe7cf",
+    landOpacity: 0.38,
+    landLine: "#cdd8ba",
+    sand: "#e6d8b8",
+    wetland: "#cfe0d8",
+    ice: "#eef2f2",
+    road: "#fffdf6",
+    casing: "#d8cfb6",
+    path: "#b7ad94",
+    highway: "#f6e6b8",
+    label: "#2f2a22",
+    halo: "#f4f1e6",
+    building: "#e3dccb",
+    boundary: "#c9bfa8",
+    bands: [
+      [0.00, "rgba(158,190,142,0.66)"],
+      [0.15, "rgba(180,204,142,0.66)"],
+      [0.30, "rgba(203,218,150,0.66)"],
+      [0.46, "rgba(224,214,154,0.68)"],
+      [0.62, "rgba(220,192,132,0.70)"],
+      [0.78, "rgba(201,164,116,0.72)"],
+      [1.00, "rgba(238,236,230,0.70)"],
+    ],
+    hill: {
+      exaggeration: 0.55,
+      shadow: "rgba(60,50,30,0.38)",
+      highlight: "rgba(255,255,255,0.42)",
+      accent: "rgba(110,90,60,0.22)",
+    },
+    routeHalo: "rgba(17,17,17,0.35)",
+  },
+  dusk: {
+    id: "dusk",
+    name: "Dusk",
+    style: STYLE_URL,
+    paper: "#101619",
+    water: "#16323c",
+    waterLine: "#1f4650",
+    land: "#182226",
+    landOpacity: 0.50,
+    landLine: "#222e32",
+    sand: "#3a3428",
+    wetland: "#1b3330",
+    ice: "#22363a",
+    road: "#374247",
+    casing: "#0c1113",
+    path: "#3b474b",
+    highway: "#374247",
+    label: "#d7e0e3",
+    halo: "#101619",
+    building: "#1e282c",
+    boundary: "#334047",
+    bands: [
+      [0.00, "rgba(20,34,40,0.72)"],
+      [0.15, "rgba(26,43,48,0.74)"],
+      [0.30, "rgba(34,56,58,0.76)"],
+      [0.46, "rgba(46,74,70,0.78)"],
+      [0.62, "rgba(69,96,79,0.78)"],
+      [0.78, "rgba(111,122,88,0.78)"],
+      [1.00, "rgba(160,138,88,0.78)"],
+    ],
+    hill: {
+      exaggeration: 0.60,
+      shadow: "rgba(0,0,0,0.68)",
+      highlight: "rgba(170,210,210,0.16)",
+      accent: "rgba(110,150,140,0.20)",
+    },
+    routeHalo: "rgba(255,255,255,0.80)",
+  },
+  bright: {
+    id: "bright",
+    name: "Bright",
+    style: BUILTIN_STYLES.bright,
+    swatch: "linear-gradient(90deg, #d8e8c8 0 33%, #aecfe2 33% 66%, #ffe08a 66% 100%)",
+    hill: {
+      exaggeration: 0.38,
+      shadow: "rgba(70,60,40,0.24)",
+      highlight: "rgba(255,255,255,0.34)",
+      accent: "rgba(120,100,70,0.14)",
+    },
+    routeHalo: "rgba(17,17,17,0.35)",
+  },
+  liberty: {
+    id: "liberty",
+    name: "Liberty",
+    style: BUILTIN_STYLES.liberty,
+    swatch: "linear-gradient(90deg, #d8e8c8 0 40%, #aecfe2 40% 72%, #ffdaa6 72% 100%)",
+    hill: {
+      exaggeration: 0.46,
+      shadow: "rgba(64,52,38,0.30)",
+      highlight: "rgba(255,255,255,0.40)",
+      accent: "rgba(118,98,72,0.18)",
+    },
+    routeHalo: "rgba(17,17,17,0.35)",
+  },
+  positron: {
+    id: "positron",
+    name: "Positron",
+    style: BUILTIN_STYLES.positron,
+    swatch: "linear-gradient(90deg, #e6e9e5 0 55%, #c2c8ca 55% 100%)",
+    hill: {
+      exaggeration: 0.32,
+      shadow: "rgba(60,60,60,0.18)",
+      highlight: "rgba(255,255,255,0.30)",
+      accent: "rgba(100,100,100,0.10)",
+    },
+    routeHalo: "rgba(17,17,17,0.35)",
+  },
+};
+
+let activeBasemap = initialBasemapId;
+let currentStyleUrl = initialStyleUrl;
+let terrainMin = null;
+let terrainMax = null;
+
+function bandStops(p, minM, maxM) {
+  let lo;
+  let hi;
+  if (!Number.isFinite(minM) || !Number.isFinite(maxM) || maxM <= minM) {
+    lo = 0;
+    hi = 2500;
+  } else {
+    lo = Math.floor((minM - 8) / 10) * 10;
+    hi = Math.ceil((maxM + 8) / 10) * 10;
+  }
+  const span = Math.max(1, hi - lo);
+  const bands = span < 25
+    ? [p.bands[0], p.bands[Math.floor(p.bands.length / 2)], p.bands[p.bands.length - 1]]
+    : p.bands;
+  const out = [];
+  for (const [f, color] of bands) out.push(Math.round(lo + span * f), color);
+  return out;
+}
+
+function bandGradient(p) {
+  const n = p.bands.length;
+  const parts = p.bands.map(([, color], i) => {
+    const a = ((i / n) * 100).toFixed(2);
+    const z = (((i + 1) / n) * 100).toFixed(2);
+    return `${color} ${a}% ${z}%`;
+  });
+  return `linear-gradient(90deg, ${parts.join(", ")})`;
+}
+
+function basemapSwatch(p) {
+  return p.swatch || bandGradient(p);
+}
+
+function setTerrainPalette(minM, maxM) {
+  if (Number.isFinite(minM)) terrainMin = minM;
+  if (Number.isFinite(maxM)) terrainMax = maxM;
+  const p = BASEMAPS[activeBasemap] || BASEMAPS.classic;
+  if (map.getLayer("rf-terrain-color")) {
+    map.setPaintProperty("rf-terrain-color", "color-relief-color",
+      ["interpolate", ["linear"], ["elevation"], ...bandStops(p, terrainMin, terrainMax)]);
+  }
+  if (map.getLayer("rf-terrain-hillshade")) {
+    map.setPaintProperty("rf-terrain-hillshade", "hillshade-exaggeration", p.hill.exaggeration);
+    map.setPaintProperty("rf-terrain-hillshade", "hillshade-shadow-color", p.hill.shadow);
+    map.setPaintProperty("rf-terrain-hillshade", "hillshade-highlight-color", p.hill.highlight);
+    map.setPaintProperty("rf-terrain-hillshade", "hillshade-accent-color", p.hill.accent);
+  }
+}
+
+// Anchor the hypsometric bands to the terrain currently on screen. The worker
+// samples the visible DEM tiles, so panning from Michigan to the Rockies
+// rescales the ramp instead of painting every peak the top band color.
+let terrainSeq = 0;
+let terrainTimer = null;
+let terrainKey = "";
+
+function terrainTintActive() {
+  const p = BASEMAPS[activeBasemap];
+  return !!(p && p.bands && map.getLayer("rf-terrain-color"));
+}
+
+function scheduleTerrainRange(delay = 320) {
+  if (!terrainTintActive()) return;
+  if (terrainTimer) clearTimeout(terrainTimer);
+  terrainTimer = setTimeout(requestTerrainRange, delay);
+}
+
+function requestTerrainRange() {
+  terrainTimer = null;
+  if (!terrainTintActive()) return;
+  const b = map.getBounds();
+  const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+  const zoom = map.getZoom();
+  const key = `${zoom.toFixed(2)}|${bounds.map((v) => v.toFixed(3)).join(",")}`;
+  if (key === terrainKey) return;
+  terrainKey = key;
+  terrainSeq += 1;
+  worker.postMessage({ type: "elevRange", id: terrainSeq, bounds, zoom });
+}
+
+function renderLayersMenu() {
+  const menu = el("layersMenu");
+  if (!menu) return;
+  menu.innerHTML = `<div class="layers-title">Basemap</div>` +
+    Object.values(BASEMAPS).map((p) => `
+      <button type="button" class="layer-opt${p.id === activeBasemap ? " on" : ""}"
+        data-bm="${p.id}" role="menuitemradio"
+        aria-checked="${p.id === activeBasemap}">
+        <span class="ramp" style="background:${basemapSwatch(p)}"></span>
+        <span class="nm">${p.name}</span>
+        <span class="pick">${p.id === activeBasemap ? "●" : ""}</span>
+      </button>`).join("");
+}
+
+function setLayersOpen(open) {
+  const menu = el("layersMenu");
+  const btn = el("layersToggle");
+  if (!menu || !btn) return;
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+}
+
+function applyBasemap(id, persist = true) {
+  const p = BASEMAPS[id] || BASEMAPS.classic;
+  if (p.id === activeBasemap && p.style === currentStyleUrl) return;
+  activeBasemap = p.id;
+  currentStyleUrl = p.style;
+  renderLayersMenu();
+  if (persist) {
+    try { localStorage.setItem("rf-basemap", p.id); } catch (_) { /* storage can be disabled */ }
+  }
+  // Reloading the style resets any custom paint and lets setupMapLayers
+  // rebuild the relief and route layers for the newly selected basemap.
+  map.setStyle(p.style);
+}
+
+el("layersToggle").addEventListener("click", (e) => {
+  e.stopPropagation();
+  setLayersOpen(el("layersMenu").hidden);
+});
+
+el("layersMenu").addEventListener("click", (e) => {
+  const b = e.target.closest(".layer-opt");
+  if (!b) return;
+  applyBasemap(b.dataset.bm);
+  setLayersOpen(false);
+});
+
+document.addEventListener("click", (e) => {
+  const box = el("layers");
+  if (!box || !box.contains(e.target)) setLayersOpen(false);
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") setLayersOpen(false);
+});
+
+map.on("click", () => setLayersOpen(false));
+
+// Pull the Liberty basemap toward the selected paper, then let the
+// hypsometric relief supply the color instead of fighting the stock basemap.
+function paintBasemap(p) {
+  const style = map.getStyle();
+  if (!style || !style.layers) return;
+  const setPaint = (id, prop, value) => {
+    try { map.setPaintProperty(id, prop, value); } catch (_) { /* not applicable */ }
+  };
+  const setLayout = (id, prop, value) => {
+    try { map.setLayoutProperty(id, prop, value); } catch (_) { /* not applicable */ }
+  };
+
+  for (const l of style.layers) {
+    if (l.type === "background") {
+      setPaint(l.id, "background-color", p.paper);
+      continue;
+    }
+    if (l.id === "water" && l.type === "fill") {
+      setPaint(l.id, "fill-color", p.water);
+      continue;
+    }
+    if (l.id === "waterway_river" || l.id === "waterway_other") {
+      setPaint(l.id, "line-color", p.waterLine);
+      continue;
+    }
+    if (l.id === "landcover_wood" || l.id === "landcover_grass" || l.id === "park") {
+      setPaint(l.id, "fill-color", p.land);
+      setPaint(l.id, "fill-opacity", p.landOpacity);
+      continue;
+    }
+    if (l.id === "landcover_sand") {
+      setPaint(l.id, "fill-color", p.sand || p.land);
+      setPaint(l.id, "fill-opacity", 0.55);
+      continue;
+    }
+    if (l.id === "landcover_wetland") {
+      setPaint(l.id, "fill-color", p.wetland || p.land);
+      setPaint(l.id, "fill-opacity", 0.5);
+      continue;
+    }
+    if (l.id === "landcover_ice") {
+      setPaint(l.id, "fill-color", p.ice || p.land);
+      setPaint(l.id, "fill-opacity", 0.5);
+      continue;
+    }
+    if (l.id.startsWith("landuse_")) {
+      setPaint(l.id, "fill-color", p.land);
+      setPaint(l.id, "fill-opacity", p.landOpacity);
+      continue;
+    }
+    if (l.id === "park_outline") {
+      setPaint(l.id, "line-color", p.landLine);
+      continue;
+    }
+    if (l.id.startsWith("road_") && l.type === "line") {
+      if (l.id.endsWith("_casing")) {
+        setPaint(l.id, "line-color", p.casing);
+      } else if (l.id === "road_path_pedestrian") {
+        setPaint(l.id, "line-color", p.path);
+      } else if (p.highway && /road_(motorway|trunk_primary|secondary_tertiary|link)/.test(l.id)) {
+        setPaint(l.id, "line-color", p.highway);
+      } else {
+        setPaint(l.id, "line-color", p.road);
+      }
+      continue;
+    }
+    if (l.id === "boundary_3") {
+      setPaint(l.id, "line-color", p.boundary);
+      continue;
+    }
+    if (l.id === "building" || l.id === "building-3d") {
+      if (l.type === "fill") {
+        setPaint(l.id, "fill-color", p.building);
+        setPaint(l.id, "fill-opacity", 0.45);
+      } else {
+        setLayout(l.id, "visibility", "none");
+      }
+      continue;
+    }
+    if (l.type === "symbol") {
+      setPaint(l.id, "text-color", p.label);
+      setPaint(l.id, "text-halo-color", p.halo);
+      if (l.id.startsWith("poi_") || l.id.startsWith("highway-shield") ||
+          l.id === "road_shield_us" || l.id.startsWith("road_one_way_arrow") ||
+          l.id === "airport") {
+        setLayout(l.id, "visibility", "none");
+      }
+    }
+  }
+}
+
 function addTerrainRelief() {
   if (map.getSource("rf-terrain-dem")) return;
+
+  const p = BASEMAPS[activeBasemap] || BASEMAPS.classic;
+  const custom = !!p.bands;
+  if (custom) paintBasemap(p);
 
   map.addSource("rf-terrain-dem", {
     type: "raster-dem",
@@ -76,38 +452,47 @@ function addTerrainRelief() {
   const beforeId =
     (layers.find((l) => l.type === "line") || layers.find((l) => l.type === "symbol") || {}).id;
 
-  map.addLayer({
-    id: "rf-terrain-color",
-    type: "color-relief",
-    source: "rf-terrain-dem",
-    paint: {
-      "color-relief-opacity": 1,
-      "color-relief-color": [
-        "interpolate", ["linear"], ["elevation"],
-        -100, "rgba(0,0,0,0)",
-        1, "rgba(0,0,0,0)",
-        40, "rgba(126,156,96,0.16)",
-        300, "rgba(184,194,118,0.24)",
-        800, "rgba(216,192,138,0.30)",
-        1500, "rgba(198,160,118,0.34)",
-        2500, "rgba(214,199,184,0.38)",
-        4000, "rgba(245,245,245,0.42)",
-      ],
-    },
-  }, beforeId);
+  if (custom) {
+    map.addLayer({
+      id: "rf-terrain-color",
+      type: "color-relief",
+      source: "rf-terrain-dem",
+      paint: {
+        "color-relief-opacity": 1,
+        "color-relief-color": [
+          "interpolate", ["linear"], ["elevation"], ...bandStops(p, terrainMin, terrainMax),
+        ],
+      },
+    }, beforeId);
+  }
 
   map.addLayer({
     id: "rf-terrain-hillshade",
     type: "hillshade",
     source: "rf-terrain-dem",
     paint: {
-      "hillshade-exaggeration": 0.4,
-      "hillshade-shadow-color": "rgba(46,38,28,0.5)",
-      "hillshade-highlight-color": "rgba(255,255,255,0.32)",
-      "hillshade-accent-color": "rgba(107,95,77,0.28)",
+      "hillshade-exaggeration": p.hill.exaggeration,
+      "hillshade-shadow-color": p.hill.shadow,
+      "hillshade-highlight-color": p.hill.highlight,
+      "hillshade-accent-color": p.hill.accent,
       "hillshade-illumination-direction": 315,
     },
   }, beforeId);
+
+  // The relief sits above the style's fills, so repaint water on top of it.
+  // Roads, rails, and labels stay above both. Built-in sheets keep their own
+  // water colors and need no overlay.
+  if (custom && map.getSource("openmaptiles")) {
+    map.addLayer({
+      id: "rf-terrain-water",
+      type: "fill",
+      source: "openmaptiles",
+      "source-layer": "water",
+      paint: { "fill-color": p.water, "fill-opacity": 0.92 },
+    }, beforeId);
+  }
+
+  renderLayersMenu();
 }
 
 function setOrigin(lngLat, fly, keepResults) {
@@ -146,37 +531,63 @@ map.on("click", (e) => {
   setStatus("");
 });
 
+let routeHandlersBound = false;
+
 function addRouteLayers() {
   if (map.getSource("routes")) return;
+  const p = BASEMAPS[activeBasemap] || BASEMAPS.classic;
 
   map.addSource("routes", { type: "geojson", data: emptyFC() });
   map.addLayer({
     id: "route-halo", type: "line", source: "routes",
     layout: { "line-cap": "round", "line-join": "round" },
-    paint: { "line-color": "#000", "line-width": 8, "line-opacity": 0.10 },
+    paint: { "line-color": p.routeHalo, "line-width": 7, "line-opacity": 0.85 },
   });
   map.addLayer({
     id: "route-line", type: "line", source: "routes",
     layout: { "line-cap": "round", "line-join": "round" },
-    paint: { "line-color": ["get", "color"], "line-width": 3, "line-opacity": 0.5 },
+    paint: { "line-color": ["get", "color"], "line-width": 3.2, "line-opacity": 0.95 },
   });
 
-  map.on("click", "route-line", (e) => {
-    selectRoute(e.features[0].properties.rank - 1, false);
+  if (!routeHandlersBound) {
+    routeHandlersBound = true;
+    map.on("click", "route-line", (e) => {
+      selectRoute(e.features[0].properties.rank - 1, false);
+    });
+    map.on("mouseenter", "route-line", () => { map.getCanvas().style.cursor = "pointer"; });
+    map.on("mouseleave", "route-line", () => { map.getCanvas().style.cursor = ""; });
+  }
+}
+
+// A style switch drops the GeoJSON source, so put the current results back
+// and restore the active row's emphasis.
+function restoreRoutes() {
+  const src = map.getSource("routes");
+  if (!src || !state.routes.length) return;
+  src.setData({
+    type: "FeatureCollection",
+    features: state.routes.map((r) => ({
+      type: "Feature",
+      properties: { rank: r.rank, color: r.color },
+      geometry: { type: "LineString", coordinates: r.geometry },
+    })),
   });
-  map.on("mouseenter", "route-line", () => { map.getCanvas().style.cursor = "pointer"; });
-  map.on("mouseleave", "route-line", () => { map.getCanvas().style.cursor = ""; });
+  selectRoute(state.active >= 0 ? state.active : 0, false);
 }
 
 function setupMapLayers() {
   addTerrainRelief();
   addRouteLayers();
+  restoreRoutes();
+  renderLayersMenu();
+  scheduleTerrainRange(250);
 }
 
 // `load` can be held up by missing glyphs or a slow font CDN, so add layers as
 // soon as the style itself is ready. The load handler is a harmless fallback.
 map.on("style.load", setupMapLayers);
 map.on("load", setupMapLayers);
+map.on("moveend", () => scheduleTerrainRange());
 if (map.isStyleLoaded()) setupMapLayers();
 
 /* ---------- controls ---------- */
@@ -778,9 +1189,55 @@ function profileSvg(profile, color, target) {
   </svg>`;
 }
 
+// Red at 0%, amber in the middle, green as the match gets strong. The
+// 65–85% band is stretched so typical course results read as a real gradient.
+const MATCH_STOPS = [
+  [0, [217, 45, 32]],
+  [50, [232, 89, 12]],
+  [65, [224, 161, 0]],
+  [75, [163, 184, 0]],
+  [85, [47, 158, 68]],
+  [100, [11, 143, 69]],
+];
+
+function matchColor(pct) {
+  const v = Math.max(0, Math.min(100, pct));
+  for (let i = 1; i < MATCH_STOPS.length; i++) {
+    const [b, bc] = MATCH_STOPS[i];
+    if (v <= b) {
+      const [a, ac] = MATCH_STOPS[i - 1];
+      const t = (v - a) / (b - a);
+      const c = ac.map((n, j) => Math.round(n + (bc[j] - n) * t));
+      return `rgb(${c.join(", ")})`;
+    }
+  }
+  return "rgb(11, 143, 69)";
+}
+
+function matchRing(match) {
+  if (!Number.isFinite(match)) return "";
+  const pct = Math.max(0, Math.min(100, match));
+  const C = 2 * Math.PI * 12;
+  const off = C * (1 - pct / 100);
+  return `<span class="r-ring" title="Elevation-shape match: ${pct}%" aria-label="${pct} percent match">
+    <svg viewBox="0 0 30 30" aria-hidden="true">
+      <circle class="r-ring-track" cx="15" cy="15" r="12"></circle>
+      <circle class="r-ring-progress" cx="15" cy="15" r="12"
+        style="stroke:${matchColor(pct)};stroke-dasharray:${C.toFixed(2)};stroke-dashoffset:${C.toFixed(2)}"
+        data-off="${off.toFixed(2)}"></circle>
+    </svg>
+    <b>${pct}</b>
+  </span>`;
+}
+
 function renderResults(data, secs) {
   state.routes = data.routes;
   state.active = -1;
+
+  if (terrainMin === null && Number.isFinite(data.terrain_min_m) && Number.isFinite(data.terrain_max_m)) {
+    setTerrainPalette(data.terrain_min_m, data.terrain_max_m);
+  }
+  scheduleTerrainRange(0);
 
   const course = data.course;
   const isCourse = !!course;
@@ -861,9 +1318,6 @@ function renderResults(data, secs) {
     row.className = "row";
     row.dataset.rank = r.rank;
     const gainText = perMile ? `${fmt(r.gain_per_mi)} ft/mi` : `${fmt(r.gain_ft)} ft`;
-    const matchBadge = isCourse && Number.isFinite(r.match)
-      ? `<span class="r-match" title="Elevation-shape match">${r.match}%</span>`
-      : "";
     const busyPct = Number(r.busy_pct);
     const busyBadge = Number.isFinite(busyPct) && busyPct >= 3
       ? `<span class="r-busy" title="Longest continuous busy-road stretch: ${fmt(r.max_busy_ft)} ft">${busyPct}% busy</span>`
@@ -872,8 +1326,8 @@ function renderResults(data, secs) {
       <div class="row-top">
         <span class="swatch" style="background:${r.color}"></span>
         <span class="r-dist">${r.distance_mi.toFixed(2)} mi</span>
+        ${isCourse ? matchRing(r.match) : ""}
         <span class="r-gain">${gainText}</span>
-        ${matchBadge}
         ${busyBadge}
         <button class="gpx" title="Download GPX">GPX</button>
       </div>
@@ -882,6 +1336,12 @@ function renderResults(data, secs) {
     row.addEventListener("click", () => selectRoute(r.rank - 1, true));
     box.appendChild(row);
   }
+
+  requestAnimationFrame(() => {
+    for (const c of box.querySelectorAll(".r-ring-progress")) {
+      c.style.strokeDashoffset = c.dataset.off;
+    }
+  });
 
   const fc = {
     type: "FeatureCollection",
@@ -924,10 +1384,10 @@ function selectRoute(i, fly) {
   if (!map.getLayer("route-line")) return;
   const isSel = ["==", ["get", "rank"], i + 1];
   const many = state.routes.length > 12;
-  map.setPaintProperty("route-line", "line-width", ["case", isSel, 5, 2.5]);
-  map.setPaintProperty("route-line", "line-opacity", ["case", isSel, 1.0, many ? 0.22 : 0.4]);
-  map.setPaintProperty("route-halo", "line-width", ["case", isSel, 10, 5]);
-  map.setPaintProperty("route-halo", "line-opacity", ["case", isSel, 0.22, many ? 0.04 : 0.06]);
+  map.setPaintProperty("route-line", "line-width", ["case", isSel, 5, 3]);
+  map.setPaintProperty("route-line", "line-opacity", ["case", isSel, 1.0, many ? 0.7 : 0.92]);
+  map.setPaintProperty("route-halo", "line-width", ["case", isSel, 10, 7]);
+  map.setPaintProperty("route-halo", "line-opacity", ["case", isSel, 1.0, many ? 0.55 : 0.85]);
   if (fly && state.routes[i]) {
     const b = new maplibregl.LngLatBounds();
     state.routes[i].geometry.forEach((c) => b.extend(c));
@@ -1017,6 +1477,13 @@ ${pts}
 
 worker.onmessage = (e) => {
   const msg = e.data || {};
+
+  if (msg.type === "elevRange") {
+    if (msg.id !== terrainSeq || !msg.data || !terrainTintActive()) return;
+    setTerrainPalette(msg.data.minM, msg.data.maxM);
+    return;
+  }
+
   if (msg.id !== state.requestId) return;
 
   if (msg.type === "progress") {

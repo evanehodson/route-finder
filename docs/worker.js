@@ -14,7 +14,7 @@ const FT_PER_M = 3.280839895;
 const MAX_RADIUS_M = 22000;
 const TILE_SIZE = 256;
 const TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
-const PALETTE = ["#e63946", "#1d3557", "#2a9d8f", "#f4a261", "#8338ec", "#06d6a0", "#ef476f"];
+const PALETTE = ["#d4006f", "#0b6cff", "#ff8a00", "#00a86b", "#8e44ff", "#00b8d4", "#e23b3b"];
 
 function routeColor(i) {
   if (i < PALETTE.length) return PALETTE[i];
@@ -84,6 +84,16 @@ const tilePromises = new Map();
 
 self.onmessage = async (event) => {
   const req = event.data || {};
+  if (req.type === "elevRange") {
+    let data = null;
+    try {
+      data = await handleElevRange(req);
+    } catch (_) {
+      data = null;
+    }
+    self.postMessage({ type: "elevRange", id: req.id, data });
+    return;
+  }
   if (req.type !== "find") return;
   const id = req.id;
   const progress = (message) => self.postMessage({ type: "progress", id, message });
@@ -259,6 +269,18 @@ async function handleFind(req, progress) {
   }
   const shapeDone = Date.now();
 
+  // The map uses the search's own elevation range to build local hypsometric
+  // bands, so the Classic tint stays legible in both Michigan and the Alps.
+  let terrainMin = Infinity;
+  let terrainMax = -Infinity;
+  for (let i = 0; i < g.n; i++) {
+    const v = g.elev[i];
+    if (Number.isFinite(v)) {
+      if (v < terrainMin) terrainMin = v;
+      if (v > terrainMax) terrainMax = v;
+    }
+  }
+
   let courseOut = null;
   if (courseInfo && courseTemplate) {
     const shape = courseTemplate.shape;
@@ -298,6 +320,8 @@ async function handleFind(req, progress) {
     effective_gain_ft: Math.round(ranked.effectiveGainM * FT_PER_M),
     requested_gain_ft: Math.round(targetGainTotalM * FT_PER_M),
     max_gain_ft: Math.round(ranked.maxGainM * FT_PER_M),
+    terrain_min_m: Number.isFinite(terrainMin) ? Math.round(terrainMin) : null,
+    terrain_max_m: Number.isFinite(terrainMax) ? Math.round(terrainMax) : null,
     n_candidates: routes.length,
     n_feasible: ranked.nFeasible,
     course: courseOut,
@@ -1255,6 +1279,73 @@ function sampleTile(z, lon, lat) {
   const c = tile[y1 * TILE_SIZE + ix];
   const d = tile[y1 * TILE_SIZE + x1];
   return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+}
+
+/* Elevation range for the terrain tint. The UI asks for the min/max of what
+ * is currently on screen so a tint tuned to one region does not clip a
+ * mountain range viewed from somewhere else. Percentiles trim stray DEM
+ * spikes, and the tile budget keeps a continental view cheap. */
+const RANGE_TILE_BUDGET = 36;
+const RANGE_STRIDE = 2;
+const RANGE_MIN_SPAN_M = 25;
+
+async function handleElevRange(req) {
+  const [w, s, e, n] = req.bounds || [];
+  if (![w, s, e, n].every(Number.isFinite) || e <= w || n <= s) return null;
+
+  let z = Math.max(2, Math.min(12, Math.round(Number(req.zoom) || 8)));
+  while (z > 2 && tileCount(z, s, n, w, e) > RANGE_TILE_BUDGET) z -= 1;
+  const keys = tileKeys(z, s, n, w, e);
+  if (!keys.length) return null;
+
+  await loadTileBatch(z, keys);
+
+  const vals = [];
+  for (const [x, y] of keys) {
+    const tile = tileCache.get(`${z}/${x}/${y}`);
+    if (!tile) continue;
+    const [c0, c1] = pixelCols(z, x, w, e);
+    const [r0, r1] = pixelRows(z, y, s, n);
+    for (let r = r0; r <= r1; r += RANGE_STRIDE) {
+      const row = r * TILE_SIZE;
+      for (let c = c0; c <= c1; c += RANGE_STRIDE) {
+        const v = tile[row + c];
+        if (Number.isFinite(v) && v > -600) vals.push(v);
+      }
+    }
+  }
+  if (vals.length < 8) return null;
+
+  vals.sort((a, b) => a - b);
+  const q = (f) => vals[Math.min(vals.length - 1, Math.max(0, Math.round((vals.length - 1) * f)))];
+  let minM = q(0.02);
+  let maxM = q(0.98);
+  if (maxM - minM < RANGE_MIN_SPAN_M) {
+    const mid = (minM + maxM) / 2;
+    minM = mid - RANGE_MIN_SPAN_M / 2;
+    maxM = mid + RANGE_MIN_SPAN_M / 2;
+  }
+  return { minM, maxM, zoom: z, samples: vals.length };
+}
+
+function pixelCols(z, x, w, e) {
+  const scale = TILE_SIZE * 2 ** z;
+  const c0 = Math.ceil(((w + 180) / 360) * scale - x * TILE_SIZE);
+  const c1 = Math.floor(((e + 180) / 360) * scale - x * TILE_SIZE);
+  return [Math.max(0, c0), Math.min(TILE_SIZE - 1, c1)];
+}
+
+function pixelRows(z, y, s, n) {
+  const scale = TILE_SIZE * 2 ** z;
+  const r0 = Math.ceil(mercatorY(n) * scale - y * TILE_SIZE);
+  const r1 = Math.floor(mercatorY(s) * scale - y * TILE_SIZE);
+  return [Math.max(0, r0), Math.min(TILE_SIZE - 1, r1)];
+}
+
+function mercatorY(lat) {
+  const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+  const rad = (clamped * Math.PI) / 180;
+  return (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2;
 }
 
 async function mapLimit(items, limit, fn) {
