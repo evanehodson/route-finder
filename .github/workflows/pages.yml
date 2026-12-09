@@ -35,6 +35,21 @@ jobs:
         with:
           path: docs
 
+      - name: Wait for artifact to be indexed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 30); do
+            n=$(curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+              | jq --arg name github-pages '[.artifacts[] | select(.name == $name)] | length')
+            echo "attempt ${i}: ${n} github-pages artifact(s)"
+            if [ "${n}" -gt 0 ]; then exit 0; fi
+            sleep 5
+          done
+          echo "::error::github-pages artifact did not become visible"
+          exit 1
+
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v5
