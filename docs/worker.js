@@ -320,6 +320,8 @@ async function handleFind(req, progress) {
     effective_gain_ft: Math.round(ranked.effectiveGainM * FT_PER_M),
     requested_gain_ft: Math.round(targetGainTotalM * FT_PER_M),
     max_gain_ft: Math.round(ranked.maxGainM * FT_PER_M),
+    min_gain_ft: Math.round(ranked.minGainM * FT_PER_M),
+    below_floor: ranked.belowFloor,
     terrain_min_m: Number.isFinite(terrainMin) ? Math.round(terrainMin) : null,
     terrain_max_m: Number.isFinite(terrainMax) ? Math.round(terrainMax) : null,
     n_candidates: routes.length,
@@ -1833,10 +1835,18 @@ function profileCandidates(g, candidates, opts) {
     let match;
     if (courseTemplate) {
       const series = routeSeries(g, c.nodes);
+      const spanM = series.dist[series.dist.length - 1] || c.distanceM;
+      // Normalise by the gain the course section *would* have at this route's
+      // distance, not by the route's own gain.  Comparing each profile against
+      // its own gain made a 2,700 ft climb look identical to a 140 ft bump;
+      // this keeps the comparison in real elevation terms, so overshooting the
+      // section's climb lowers the match instead of being normalised away.
+      const refGainM = courseTemplate.sectionGainM *
+        (spanM / Math.max(1, courseTemplate.sectionDistanceM));
       const shape = RouteCourse.shapeFromSeries(
         series.dist,
         series.elev,
-        metrics.gainM,
+        refGainM,
         RouteCourse.SHAPE_SAMPLES
       );
       const cmp = RouteCourse.compareShape(shape, courseTemplate.shape);
@@ -2039,6 +2049,7 @@ function rankRoutes(routes, L, opts) {
   const avoid = !!opts.avoidBusy;
   const gains = routes.map((r) => r.gainM);
   const maxGain = Math.max(...gains);
+  const minGain = Math.min(...gains);
   const requested = course
     ? Math.max(opts.targetGainTotalM, 1)
     : opts.targetGainTotalM;
@@ -2050,19 +2061,39 @@ function rankRoutes(routes, L, opts) {
   const under = opts.gainTolerance + (capped ? 0.12 : 0);
   const lo = flatCourse ? 0 : effective * (1 - under);
   const hi = flatCourse ? Infinity : effective * (1 + opts.overGainTolerance);
+  // The target is below every distance-valid route: the local terrain simply
+  // cannot produce a route this flat. There is no point ranking by shape
+  // match, because a huge climb can mimic the course's silhouette.
+  const belowFloor = !flatCourse && !capped && hi < minGain;
+
+  const courseW = opts.courseWeights || [0.45, 0.22, 0.33];
+  // Composite fit: distance, gain (overshoot is penalised but undershoot is
+  // not hidden), and profile shape. Filling a sparse band and ordering the
+  // fallback this way stops a 20x-target climb from outranking the smallest
+  // real climb just because its silhouette matches.
+  const courseScore = (r) => {
+    const dErr = Math.abs(r.distanceM - opts.targetDistanceM) / opts.targetDistanceM;
+    const gErr = flatCourse
+      ? r.gainM / Math.max(1, maxGain)
+      : r.gainM >= effective
+        ? (r.gainM / effective - 1) * opts.overGainPenalty
+        : (effective - r.gainM) / effective;
+    const sErr = Number.isFinite(r.shapeErr) ? r.shapeErr : 1;
+    const roadErr = avoid ? safetyError(r) : 0;
+    return courseW[0] * dErr + courseW[1] * gErr + courseW[2] * sErr + SAFETY_WEIGHT * roadErr;
+  };
 
   let feasible = routes.filter((r) => r.gainM >= lo && r.gainM <= hi);
   let relaxed = false;
   if (feasible.length < opts.minFeasible) {
-    // Too few routes sit in the target gain band. In course mode the profile
-    // shape is the point, so fill from the routes whose shapes look most like
-    // the course. Filling by closest raw gain would surface the flattest
-    // options and hide the climbs the runner actually wants.
+    // Too few routes sit in the target gain band. Fill by overall fit rather
+    // than raw shape or raw gain: raw shape surfaces huge climbs whose profile
+    // happens to look right, raw gain surfaces flat routes that ignore the
+    // course. The composite keeps the closest distance, gain, and shape.
     const inBand = new Set(feasible);
-    const shapeErr = (r) => (Number.isFinite(r.shapeErr) ? r.shapeErr : 1);
     const gainErr = (r) => Math.abs(r.gainM - effective);
     const cmp = course
-      ? (a, b) => shapeErr(a) - shapeErr(b)
+      ? (a, b) => courseScore(a) - courseScore(b)
       : (a, b) => gainErr(a) - gainErr(b);
     const fill = routes.filter((r) => !inBand.has(r)).sort(cmp);
     feasible = feasible.slice().sort(cmp).concat(fill).slice(0, opts.minFeasible);
@@ -2105,22 +2136,11 @@ function rankRoutes(routes, L, opts) {
   let bestShapeErr = null;
 
   if (course) {
-    // Distance first, then the course shape, then gain. Shape is an RMS of
-    // gain-normalised profiles, so it is comparable across routes.
-    const [w1, w2, w3] = opts.courseWeights || [0.45, 0.22, 0.33];
+    // Composite fit of distance, gain, and elevation profile, with the profile
+    // compared in real elevation terms (see courseScore).
     for (const r of feasible) {
-      const dErr = Math.abs(r.distanceM - opts.targetDistanceM) / opts.targetDistanceM;
-      let gErr;
-      if (flatCourse) {
-        gErr = r.gainM / Math.max(1, maxGain);
-      } else {
-        gErr = r.gainM >= effective
-          ? (r.gainM / effective - 1) * opts.overGainPenalty
-          : (effective - r.gainM) / effective;
-      }
+      r.score = courseScore(r);
       const sErr = Number.isFinite(r.shapeErr) ? r.shapeErr : 1;
-      const roadErr = avoid ? safetyError(r) : 0;
-      r.score = w1 * dErr + w2 * gErr + w3 * sErr + SAFETY_WEIGHT * roadErr;
       if (bestShapeErr === null || sErr < bestShapeErr) {
         bestShapeErr = sErr;
         bestMatch = r.match;
@@ -2144,14 +2164,30 @@ function rankRoutes(routes, L, opts) {
     }
   }
 
+  // Order course results by what actually fits. When the whole area is hillier
+  // than the target, lead with the smallest climb: it is the least overkill
+  // option, and shape match alone would put a 20x-target climb on top. A
+  // genuinely in-band set still lists the best shape match first.
+  const orderCourse = (list) => {
+    if (belowFloor) {
+      list.sort((a, b) =>
+        a.gainM - b.gainM ||
+        (Number.isFinite(b.match) ? b.match : -1) - (Number.isFinite(a.match) ? a.match : -1) ||
+        a.score - b.score);
+    } else if (relaxed) {
+      list.sort((a, b) => a.score - b.score);
+    } else {
+      list.sort((a, b) => {
+        const am = Number.isFinite(a.match) ? a.match : -1;
+        const bm = Number.isFinite(b.match) ? b.match : -1;
+        return bm - am || a.score - b.score;
+      });
+    }
+    return list;
+  };
+
   if (course) {
-    // The UI presents the elevation-shape match prominently, so list the best
-    // match first; use the composite score only to break ties.
-    feasible.sort((a, b) => {
-      const am = Number.isFinite(a.match) ? a.match : -1;
-      const bm = Number.isFinite(b.match) ? b.match : -1;
-      return bm - am || a.score - b.score;
-    });
+    orderCourse(feasible);
   } else {
     feasible.sort((a, b) => a.score - b.score);
   }
@@ -2196,19 +2232,23 @@ function rankRoutes(routes, L, opts) {
   }
 
   // Overlap pruning runs in threshold passes, so restore the intended display
-  // order after it: best course match first, composite score as the tie-break.
+  // order after it.
   if (course) {
-    selected.sort((a, b) => {
-      const am = Number.isFinite(a.match) ? a.match : -1;
-      const bm = Number.isFinite(b.match) ? b.match : -1;
-      return bm - am || a.score - b.score;
-    });
+    orderCourse(selected);
+    // The header advertises the top row's match, so keep them in sync even
+    // when the fallback leads with the smallest climb instead of the best
+    // silhouette.
+    if (selected.length && Number.isFinite(selected[0].match)) {
+      bestMatch = selected[0].match;
+    }
   }
 
   return {
     routes: selected,
     capped,
     relaxed,
+    belowFloor,
+    minGainM: minGain,
     safetyRelaxed,
     safetyGainRelaxed,
     effectiveGainM: effective,

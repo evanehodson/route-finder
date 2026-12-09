@@ -29,7 +29,7 @@ const state = {
 const TERRAIN = ["rolling", "mixed", "climb"];
 const TERRAIN_LABEL = ["Rolling", "In-between", "Big climb"];
 // Bump the version whenever worker.js changes so browsers fetch the new code.
-const WORKER_URL = "worker.js?v=22";
+const WORKER_URL = "worker.js?v=25";
 
 const COURSE = window.RouteCourse;
 const MI_TO_M = COURSE ? COURSE.MI_TO_M : 1609.344;
@@ -540,12 +540,12 @@ function addRouteLayers() {
   map.addSource("routes", { type: "geojson", data: emptyFC() });
   map.addLayer({
     id: "route-halo", type: "line", source: "routes",
-    layout: { "line-cap": "round", "line-join": "round" },
+    layout: { "line-cap": "round", "line-join": "round", "line-sort-key": 0 },
     paint: { "line-color": p.routeHalo, "line-width": 7, "line-opacity": 0.85 },
   });
   map.addLayer({
     id: "route-line", type: "line", source: "routes",
-    layout: { "line-cap": "round", "line-join": "round" },
+    layout: { "line-cap": "round", "line-join": "round", "line-sort-key": 0 },
     paint: { "line-color": ["get", "color"], "line-width": 3.2, "line-opacity": 0.95 },
   });
 
@@ -1263,14 +1263,17 @@ function renderResults(data, secs) {
       `<div class="note">Start moved ${km} km to the nearest connected network.</div>`);
     setOrigin({ lng: data.origin[0], lat: data.origin[1] }, false, true);
   }
-  const quietGainNote = !!(data.avoid_busy_roads && data.safety_gain_relaxed);
+  const quietGainNote = !!(data.avoid_busy_roads && data.safety_gain_relaxed && !data.below_floor);
   if (data.capped) {
     notes.insertAdjacentHTML("beforeend", isCourse
       ? `<div class="note">The biggest climbs here reach ~${fmt(data.max_gain_ft)} ft; the course target is ~${fmt(data.requested_gain_ft)} ft, so these are the closest matches.</div>`
       : `<div class="note">Only ~${maxGainText} of gain is reachable here (~${shortfallText} short); showing the closest achievable.</div>`);
+  } else if (data.below_floor) {
+    notes.insertAdjacentHTML("beforeend",
+      `<div class="note">Every ~${data.requested.distance_mi} mi route here climbs at least ~${fmt(data.min_gain_ft)} ft; the course's ~${fmt(data.requested_gain_ft)} ft target is far lower, so these are the smallest climbs available.</div>`);
   } else if (data.relaxed && !quietGainNote) {
     notes.insertAdjacentHTML("beforeend", isCourse
-      ? `<div class="note">Few routes here land near the course's ~${fmt(data.requested_gain_ft)} ft gain; showing the routes with the closest hill shapes.</div>`
+      ? `<div class="note">Few routes here land near the course's ~${fmt(data.requested_gain_ft)} ft gain; showing the closest climbs.</div>`
       : `<div class="note">Few routes land near ${requestedGainText} here; showing the closest matches.</div>`);
   }
   if (data.avoid_busy_roads && data.safety_relaxed) {
@@ -1392,6 +1395,11 @@ function selectRoute(i, fly) {
   map.setPaintProperty("route-line", "line-opacity", ["case", isSel, 1.0, many ? 0.7 : 0.92]);
   map.setPaintProperty("route-halo", "line-width", ["case", isSel, 10, 7]);
   map.setPaintProperty("route-halo", "line-opacity", ["case", isSel, 1.0, many ? 0.55 : 0.85]);
+  // Draw the selected route above every overlapping route so its colour is
+  // never hidden by a route that happens to come later in the source.
+  const sortKey = ["case", isSel, 1, 0];
+  map.setLayoutProperty("route-line", "line-sort-key", sortKey);
+  map.setLayoutProperty("route-halo", "line-sort-key", sortKey);
   if (fly && state.routes[i]) {
     const b = new maplibregl.LngLatBounds();
     state.routes[i].geometry.forEach((c) => b.extend(c));

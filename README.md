@@ -85,16 +85,21 @@ The course is always used **as raced, in one direction**. It is never mirrored.
 The selected section is resampled to your run distance, and the target gain is
 the section's gain scaled by `run distance / section distance`. Any closed
 topology is allowed — loop, lollipop, or out-and-back — and the whole route
-profile is compared against the one-way reference. Shape matching normalizes
-each profile by its gain and accepts the better of the candidate's forward or
-reverse orientation, so a loop that runs the hills in the opposite direction is
-not penalized. Results are listed best match first.
+profile is compared against the one-way reference. The comparison uses **real
+elevation**, not each profile's own gain: the route profile is normalised by the
+gain the section would have at that route's distance. A 2,700 ft climb therefore
+cannot masquerade as a match for a 140 ft section just because its silhouette
+scales the same way. The better of the candidate's forward or reverse orientation
+is accepted, so a loop that runs the hills in the opposite direction is not
+penalized. Results are listed by how well they match.
 
 When no route comes close to the section's gain — a low-gain course at a
 mountain trailhead, for example — the list falls back to the routes with the
-closest hill **shapes**, not the flattest routes, so a big-climb section still
-surfaces the local climbs. Those routes may climb well above the course target;
-the note says so.
+best overall fit: distance, gain, and elevation profile together. If the target
+is below every distance-valid route (the terrain itself is hillier than the
+course), the list leads with the **smallest available climb** and says the
+course target is far lower. This keeps a flat course section from being
+"matched" by a 2,000 ft mountain route.
 
 When the quiet-route filter has to loosen the gain match, the note offers
 **Show gain matches**, which re-runs the search with the busy-road filter off so
