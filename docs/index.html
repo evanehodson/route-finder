@@ -109,7 +109,7 @@
   }
 
   .avoid {
-    display: flex; align-items: center; gap: 6px; margin: -3px 0 10px;
+    display: flex; align-items: center; gap: 6px; margin: 0 0 10px;
     font-size: 11px; color: var(--muted); cursor: pointer; user-select: none;
   }
   .avoid input {
@@ -254,11 +254,6 @@
   </div>
 
   <div id="panelBody">
-  <label class="avoid" title="Prefer paths, sidewalks, and quiet streets; short connectors may still touch a busy road.">
-    <input type="checkbox" id="avoidBusy" checked>
-    <span>Avoid busy roads</span>
-  </label>
-
   <button class="locate" id="locate">◎ Use my location</button>
 
   <div class="field">
@@ -304,6 +299,11 @@
       <div class="course-meta" id="courseMeta"></div>
     </div>
   </div>
+
+  <label class="avoid" title="Prefer paths, sidewalks, and quiet streets; short connectors may still touch a busy road.">
+    <input type="checkbox" id="avoidBusy" checked>
+    <span>Avoid busy roads</span>
+  </label>
 
   <button class="go" id="go">Find routes</button>
   <div class="status" id="status"></div>
